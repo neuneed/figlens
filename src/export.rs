@@ -230,11 +230,18 @@ pub(crate) fn prepared_export(
         return Ok((image, report));
     }
     // Fit the longest side into `max_px`, so an agent's inline image stays small.
-    let longest = (area[2] - area[0]).max(area[3] - area[1]) * scale;
+    let (width, height) = (area[2] - area[0], area[3] - area[1]);
+    let longest = width.max(height) * scale;
     let scale = match max_px {
         Some(max) if longest > f64::from(max) => scale * f64::from(max) / longest,
         _ => scale,
     };
+    // Check the scaled raster size before SVG generation and Pixmap allocation.
+    render::checked_pixel_size(
+        width * scale,
+        height * scale,
+        &format!("export of node {id} at scale {scale:.4}"),
+    )?;
     let (svg, dropped) = prepared.export_svg_reporting(tree, area, scale, layout);
     note(&dropped);
     let pixmap = render::pixmap(&svg)?;
@@ -816,6 +823,101 @@ mod tests {
         let full = encode(&p, Format::Jpg, 90, None).unwrap().bytes.len();
         let fit = encode(&p, Format::Jpg, 90, Some(full / 2)).unwrap();
         assert!(fit.bytes.len() <= full / 2 && fit.quality < 90);
+    }
+
+    #[test]
+    fn pixel_budget_rejects_oversized_rasters_before_pixmap_allocation_but_allows_pure_svg() {
+        use kiwi_schema::Value as K;
+        assert_eq!(
+            render::checked_pixel_size(8192.0, 4096.0, "test").unwrap(),
+            (8192, 4096)
+        );
+        assert!(
+            render::checked_pixel_size(8192.0, 4097.0, "test")
+                .unwrap_err()
+                .contains("render budget")
+        );
+        assert!(
+            render::checked_pixel_size(100_000.0, 100_000.0, "test")
+                .unwrap_err()
+                .contains("render budget")
+        );
+        for (width, height) in [
+            (f64::NAN, 10.0),
+            (10.0, f64::INFINITY),
+            (-1.0, 10.0),
+            (u32::MAX as f64 + 1.0, 1.0),
+        ] {
+            assert!(
+                render::checked_pixel_size(width, height, "test").is_err(),
+                "{width}x{height}"
+            );
+        }
+        let huge_svg =
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100000" height="100000"></svg>"#;
+        let err = render::pixmap(huge_svg).unwrap_err();
+        assert!(
+            err.contains("render budget") || err.contains("pixel"),
+            "{err}"
+        );
+        // A synthetic node larger than the pixel budget fails raster export with advice, while
+        // pure SVG (no bitmap allocation) is not restricted by the raster pixel budget.
+        let object = |fields: Vec<(&'static str, K<'static>)>| {
+            K::Object("Test", fields.into_iter().collect())
+        };
+        let frame = object(vec![
+            ("type", K::Enum("NodeType", "FRAME")),
+            (
+                "size",
+                object(vec![("x", K::Float(100_000.0)), ("y", K::Float(100_000.0))]),
+            ),
+        ]);
+        let tree = crate::Tree {
+            nodes: std::collections::HashMap::from([("1:1".into(), &frame)]),
+            children: std::collections::HashMap::new(),
+            blobs: Vec::new(),
+        };
+        let run = |format: Format, max_px: Option<u32>| {
+            export(
+                &tree,
+                Path::new("unread.fig"),
+                "1:1",
+                format,
+                false,
+                1.0,
+                80,
+                None,
+                max_px,
+                &[],
+            )
+        };
+        let err = run(Format::Png, None)
+            .err()
+            .expect("oversized raster export must fail")
+            .to_string();
+        assert!(err.contains("render budget"), "{err}");
+        assert!(
+            err.contains("scale")
+                && err.contains("maxSize")
+                && err.contains("smaller node")
+                && !err.contains("narrower scope"),
+            "export keeps its scale/maxSize advice: {err}"
+        );
+        let (svg, _) = run(Format::Svg, None).expect("pure SVG export must not be pixel-bounded");
+        assert_eq!((svg.width, svg.height), (100_000, 100_000));
+        assert!(svg.bytes.starts_with(b"<svg "));
+        // maxSize brings the scaled raster back under the budget before allocation.
+        let (fit, _) = run(Format::Png, Some(16)).expect("maxSize must shrink into budget");
+        assert_eq!((fit.width, fit.height), (16, 16));
+        // An oversized embedded image is rejected by its header before decode/embedding.
+        let mut png = vec![
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+        ];
+        png.extend_from_slice(&100_000u32.to_be_bytes());
+        png.extend_from_slice(&100_000u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let err = render::check_embedded_image("huge", &png).unwrap_err();
+        assert!(err.contains("render budget"), "{err}");
     }
 
     #[test]

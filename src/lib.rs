@@ -20,6 +20,7 @@ pub mod expand;
 pub mod export;
 pub mod fonts;
 pub mod freshness;
+pub mod heavy;
 pub mod images;
 pub mod output;
 mod parse;

@@ -1,5 +1,9 @@
 //! Geometry and SVG rendering of REST-shaped nodes built with render info (`rest::render_nodes`).
 //!
+//! Raster work is bounded by a checked pixel budget before SVG generation, size computation and
+//! Pixmap allocation. Embedded source images are bounded by header dimensions before decode or
+//! embedding. Pure SVG output that allocates no bitmap is not restricted by the raster budget.
+//!
 //! Paths come straight from the `.fig`: shapes carry `fillGeometry` / `strokeGeometry` and text
 //! carries glyph outlines, all as command blobs, so no font files are needed. Everything is
 //! written in page coordinates; the SVG's viewBox picks the region.
@@ -14,6 +18,114 @@ use serde_json::Value as Json;
 use crate::Tree;
 use crate::expand::{Mat, Vec2};
 
+/// Maximum pixels for one rendered bitmap or embedded source image: 33,554,432 pixels
+/// (128 MiB RGBA). Exceeding it fails with caller-specific sizing advice (export scale,
+/// maxSize or bounds; bundle a smaller node or narrower scope) instead of attempting the
+/// allocation.
+pub const MAX_RENDER_PIXELS: u64 = 33_554_432;
+
+/// Maximum cumulative decoded pixels across the original images prepared for one export,
+/// bundle or snapshot: 33,554,432 pixels (128 MiB RGBA), so several individually accepted
+/// images cannot together exceed the single-raster budget.
+pub const MAX_EMBEDDED_PIXELS: u64 = MAX_RENDER_PIXELS;
+
+/// Checked pixel size for a width/height in CSS pixels: finite, representable and within budget.
+/// Export advice names `scale`/`maxSize`; bundle passes only choices it accepts (see
+/// [`checked_bundle_pixel_size`]).
+pub fn checked_pixel_size(width: f64, height: f64, what: &str) -> Result<(u32, u32), String> {
+    checked_pixel_size_suggesting(
+        width,
+        height,
+        what,
+        "reduce scale, maxSize or the exported bounds",
+        "reduce scale or export a smaller node",
+        "reduce scale or maxSize, or export a smaller node",
+    )
+}
+
+/// Checked pixel size for a bundle composite or reference raster, which have no scale/maxSize
+/// arguments: over-budget advice names only a smaller node or narrower scope.
+pub(crate) fn checked_bundle_pixel_size(
+    width: f64,
+    height: f64,
+    what: &str,
+) -> Result<(u32, u32), String> {
+    const ADVICE: &str = "choose a smaller node or narrower scope";
+    checked_pixel_size_suggesting(width, height, what, ADVICE, ADVICE, ADVICE)
+}
+
+fn checked_pixel_size_suggesting(
+    width: f64,
+    height: f64,
+    what: &str,
+    too_large: &str,
+    overflow: &str,
+    over_budget: &str,
+) -> Result<(u32, u32), String> {
+    if !width.is_finite() || !height.is_finite() || width < 0.0 || height < 0.0 {
+        return Err(format!("{what} has invalid dimensions {width}x{height}"));
+    }
+    let px = |len: f64| (len - 1e-3).ceil().max(1.0);
+    let (w, h) = (px(width), px(height));
+    if w > u32::MAX as f64 || h > u32::MAX as f64 {
+        return Err(format!(
+            "{what} is too large ({w}x{h} px) for a raster image; {too_large}"
+        ));
+    }
+    let (wu, hu) = (w as u64, h as u64);
+    let pixels = wu
+        .checked_mul(hu)
+        .ok_or_else(|| format!("{what} ({wu}x{hu} px) overflows the pixel budget; {overflow}"))?;
+    if pixels > MAX_RENDER_PIXELS {
+        return Err(format!(
+            "{what} is {wu}x{hu} px ({pixels} pixels), over the {MAX_RENDER_PIXELS}-pixel render budget; {over_budget}"
+        ));
+    }
+    Ok((wu as u32, hu as u32))
+}
+
+/// Pixels an embedded source image expands to, checked from its header before decoding/embedding.
+pub(crate) fn check_embedded_image(key: &str, bytes: &[u8]) -> Result<u64, String> {
+    let size = imagesize::blob_size(bytes).map_err(|_| {
+        format!(
+            "embedded image {key} has unrecognized or unreadable dimensions; cannot bound its decoded pixels; use a supported image or export a smaller node"
+        )
+    })?;
+    if size.width == 0 || size.height == 0 {
+        return Err(format!(
+            "embedded image {key} has invalid dimensions {}x{}",
+            size.width, size.height
+        ));
+    }
+    let pixels = (size.width as u64)
+        .checked_mul(size.height as u64)
+        .ok_or_else(|| format!("embedded image {key} dimensions overflow the render budget"))?;
+    if pixels > MAX_RENDER_PIXELS {
+        return Err(format!(
+            "embedded image {key} is {}x{} px, over the {MAX_RENDER_PIXELS}-pixel render budget; use a smaller image or export a smaller node",
+            size.width, size.height
+        ));
+    }
+    Ok(pixels)
+}
+
+fn check_embedded_images(images: &HashMap<String, Vec<u8>>) -> Result<(), Box<dyn Error>> {
+    let mut total = 0u64;
+    for (key, bytes) in images {
+        let pixels = check_embedded_image(key, bytes)?;
+        total = total
+            .checked_add(pixels)
+            .ok_or("embedded images total pixel count overflows the render budget")?;
+        if total > MAX_EMBEDDED_PIXELS {
+            return Err(format!(
+                "embedded images total {total} pixels, over the {MAX_EMBEDDED_PIXELS}-pixel expanded-image render budget; use smaller images or export a smaller node"
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 /// Expanded render input and original image bytes for one selected export node.
 pub(crate) struct Prepared {
     pub document: Json,
@@ -25,6 +137,7 @@ impl Prepared {
     pub fn new(tree: &Tree, fig: &Path, id: &str) -> Result<Self, Box<dyn Error>> {
         let document = crate::rest::resolve_render_nodes(tree, id)?;
         let images = images(fig, &document["document"])?;
+        check_embedded_images(&images)?;
         Ok(Self { document, images })
     }
 
@@ -38,6 +151,7 @@ impl Prepared {
         } else {
             read_images(crate::open_zip_bytes(bytes)?, refs)?
         };
+        check_embedded_images(&images)?;
         Ok(Self { document, images })
     }
 
@@ -2266,6 +2380,22 @@ pub fn pixmap(svg: &str) -> Result<resvg::tiny_skia::Pixmap, String> {
     options.image_href_resolver.resolve_string = Box::new(|_, _| None);
     let tree = resvg::usvg::Tree::from_str(svg, &options).map_err(|e| e.to_string())?;
     let size = tree.size().to_int_size();
+    checked_pixel_size(
+        f64::from(size.width()),
+        f64::from(size.height()),
+        "raster image",
+    )?;
+    let bytes = (size.width() as u64)
+        .checked_mul(size.height() as u64)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or("image pixel size overflows")?;
+    if bytes > MAX_RENDER_PIXELS * 4 {
+        return Err(format!(
+            "raster image is {}x{} px, over the render budget",
+            size.width(),
+            size.height()
+        ));
+    }
     let mut pixmap =
         resvg::tiny_skia::Pixmap::new(size.width(), size.height()).ok_or("empty image")?;
     let s = |v: u32, f: f32| v as f32 / f;

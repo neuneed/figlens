@@ -149,6 +149,13 @@ enum Admission {
     Request(Value),
 }
 
+/// What the interactive lane's `next` returns: a protocol/admitted call, or a request to drop
+/// the warm Tree because a background text or model job is waiting for the heavy-work permit.
+enum NextStep {
+    Item(Admission),
+    DropWarm,
+}
+
 /// Parses one line: protocol methods are answered here, tool calls are left for their lane.
 fn frame(line: &str, roots: &[PathBuf]) -> Admission {
     let req: Value = match serde_json::from_str(line) {
@@ -415,6 +422,22 @@ impl AdmittedCall {
         })
     }
 
+    /// Calls that decode or hold a design Tree (or otherwise do heavy work) take the process-wide
+    /// heavy permit; workspace queries, workflow and freshness stay lightweight.
+    fn requires_heavy(&self) -> bool {
+        !self.workspace() && !matches!(self.call.name(), "workflow" | "freshness")
+    }
+
+    /// Calls with no reusable warm Tree that decode their own snapshot: local or remote
+    /// search/usages/diff, remote design tools, and other file tools outside a warm match. The
+    /// caller must leave a warm Tree's scope before running them so two decoded trees never
+    /// coexist.
+    fn decodes_own_tree(&self) -> bool {
+        !self.workspace()
+            && !matches!(self.call.name(), "workflow" | "freshness")
+            && self.input.is_none()
+    }
+
     /// Whether this call reads or changes a workspace rather than a design file.
     fn workspace(&self) -> bool {
         matches!(
@@ -516,6 +539,12 @@ impl AdmittedCall {
             return self.run_workspace(roots, storage_roots).0;
         }
         let name = self.call.name();
+        #[cfg(test)]
+        if loaded.is_none() && self.decodes_own_tree() {
+            COLD_TREE_CHECKS.with(Counter::bump);
+            let live = live_warm_trees().max(0) as usize;
+            COLD_TREE_LIVE.with(|counter| counter.max(live));
+        }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.recheck(roots)?;
             if name == "workflow" {
@@ -672,6 +701,8 @@ impl AdmittedCall {
                 };
                 #[cfg(test)]
                 LOADS.with(Counter::bump);
+                #[cfg(debug_assertions)]
+                test_tree_event(&format!("decode {name}"));
                 let decoded = stamp(&path);
                 let mut doc = Document::open(&path).map_err(|e| contract::source("", e))?;
                 let message = doc.take_message()?;
@@ -876,6 +907,7 @@ pub fn serve_with(
     let dead = AtomicBool::new(false);
     let pending = Arc::new(Pending::default());
     let builds = std::sync::atomic::AtomicUsize::new(0);
+    let heavy = Arc::new(figlens::heavy::HeavyGate::new());
     #[cfg(test)]
     let counters = Counter::share();
     std::thread::scope(|scope| -> Result<(), Box<dyn Error>> {
@@ -944,9 +976,13 @@ pub fn serve_with(
         scope.spawn(move || figlens::workspace::watch::renew_until(stop));
         // Build lane: this server's jobs, one at a time; they stop when input ends or a reply
         // cannot be written. A text build that publishes queues its model layer's embed, and the
-        // visual job of a scope that had a visual layer, on the model lane, so no text build
-        // waits behind the model; each send counts as a build.
+        // visual job of a scope that had a visual layer, on the model lane; separate submission
+        // does not make workers run in parallel: both lanes run jobs through the same
+        // process-wide heavy gate, so a text rebuild waits for a model job and vice versa. Each
+        // send counts as a build.
+        let lane_heavy = heavy.clone();
         scope.spawn(move || {
+            let heavy = lane_heavy;
             for runs in build_rx {
                 if runs.model {
                     // Already counted: the model lane ends it.
@@ -957,12 +993,14 @@ pub fn serve_with(
                 }
                 let mut model_jobs = Vec::new();
                 for job in &runs.jobs {
-                    let report = figlens::workspace::jobs::run(
+                    let _background = heavy.background();
+                    let report = figlens::workspace::jobs::run_gated(
                         &runs.storage,
                         &runs.workspace_id,
                         job,
                         stop,
                         &mut |_| {},
+                        Some(&heavy),
                     );
                     if let Some(r) = report.ok().filter(|_| !stop.load(Ordering::SeqCst)) {
                         use figlens::workspace::jobs::{embed_after, visual_after};
@@ -985,16 +1023,21 @@ pub fn serve_with(
                 builds.fetch_sub(1, Ordering::SeqCst);
             }
         });
-        // Model lane: this server's embed and visual jobs, one at a time, beside its text builds.
+        // Model lane: this server's embed and visual jobs, one at a time, queued apart from text
+        // builds but sharing the same process-wide heavy gate with them and interactive decoding.
+        let lane_heavy = heavy.clone();
         scope.spawn(move || {
+            let heavy = lane_heavy;
             for runs in model_rx {
                 for job in &runs.jobs {
-                    let _ = figlens::workspace::jobs::run(
+                    let _background = heavy.background();
+                    let _ = figlens::workspace::jobs::run_gated(
                         &runs.storage,
                         &runs.workspace_id,
                         job,
                         stop,
                         &mut |_| {},
+                        Some(&heavy),
                     );
                 }
                 builds.fetch_sub(1, Ordering::SeqCst);
@@ -1002,16 +1045,29 @@ pub fn serve_with(
         });
         // Interactive lane: the warm Tree stays on this thread.
         let out = to_writer.clone();
+        let lane_heavy = heavy.clone();
         #[cfg(test)]
         let lane_counters = counters.clone();
         scope.spawn(move || {
             #[cfg(test)]
             Counter::adopt(lane_counters);
             let next = || {
-                interactive_rx
-                    .recv()
-                    .ok()
-                    .map(|queued| admit_live(pending, queued, roots, stop))
+                if lane_heavy.should_drop_warm() {
+                    return Some(NextStep::DropWarm);
+                }
+                loop {
+                    match interactive_rx.recv_timeout(std::time::Duration::from_millis(20)) {
+                        Ok(queued) => {
+                            return Some(NextStep::Item(admit_live(pending, queued, roots, stop)));
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if lane_heavy.should_drop_warm() {
+                                return Some(NextStep::DropWarm);
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                    }
+                }
             };
             interactive_loop(
                 next,
@@ -1020,6 +1076,7 @@ pub fn serve_with(
                 },
                 roots,
                 storage_roots,
+                &lane_heavy,
             );
         });
         // Reader: framing and protocol only.
@@ -1115,43 +1172,192 @@ pub fn serve_with(
     Ok(())
 }
 
+// Test-only warm Tree lifetime observer for the interactive lane.
+#[cfg(test)]
+thread_local! {
+    static LIVE_WARM_TREES: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn live_warm_trees() -> isize {
+    LIVE_WARM_TREES.with(|count| count.get())
+}
+
+#[cfg(any(test, debug_assertions))]
+struct WarmTreeObserver {
+    created: bool,
+}
+
+#[cfg(any(test, debug_assertions))]
+impl WarmTreeObserver {
+    fn new() -> Self {
+        Self { created: false }
+    }
+
+    fn created(&mut self) {
+        self.created = true;
+        #[cfg(test)]
+        LIVE_WARM_TREES.with(|count| count.set(count.get() + 1));
+        #[cfg(debug_assertions)]
+        test_tree_event("warm-tree");
+    }
+}
+
+#[cfg(any(test, debug_assertions))]
+impl Drop for WarmTreeObserver {
+    fn drop(&mut self) {
+        if self.created {
+            #[cfg(test)]
+            LIVE_WARM_TREES.with(|count| count.set(count.get().saturating_sub(1)));
+            #[cfg(debug_assertions)]
+            test_tree_event("warm-drop");
+        }
+    }
+}
+
+/// Debug-only opt-in lifecycle log for process tests; writes only when the test names a file.
+#[cfg(debug_assertions)]
+fn test_tree_event(event: &str) {
+    if let Some(path) = std::env::var_os("FIGLENS_TEST_TREE_LOG") {
+        use std::io::Write as _;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(file, "{event}");
+        }
+    }
+}
+
+/// Test builds only: `FIGLENS_TEST_HOLD=interactive:<file>` keeps the interactive lane after it
+/// has taken the heavy-work permit and while `file` exists, creating `<file>.reached`.
+#[cfg(debug_assertions)]
+fn test_hold(stage: &str) {
+    if let Some((at, file)) = std::env::var("FIGLENS_TEST_HOLD").ok().and_then(|value| {
+        value
+            .split_once(':')
+            .map(|(stage, file)| (stage.to_owned(), PathBuf::from(file)))
+    }) && at == stage
+    {
+        let _ = std::fs::write(format!("{}.reached", file.display()), "");
+        let start = std::time::Instant::now();
+        while file.exists() && start.elapsed() < std::time::Duration::from_secs(60) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
 /// Keep Document/message/Tree lexical ownership; carry admitted calls, never raw lines.
+///
+/// A local search/usages/diff, a remote design call, or any other call with no reusable warm
+/// Tree is carried out of the warm Tree's scope before it runs, so the previous decoded Tree is
+/// dropped before the call decodes its own snapshot. Ordinary find and other file tools still
+/// hit the same-file/same-stamp warm Tree. The process-wide heavy permit serializes interactive
+/// decoding with background text and model jobs; a pending job first makes this lane drop its
+/// warm Tree. Workspace search runs on this lane but decodes no document and takes no heavy
+/// permit. `FIGLENS_HEAVY_WAIT_MS` bounds the interactive wait (default 30,000 ms; invalid
+/// values use the default), returning retryable `workspace_busy` on timeout and `cancelled` when
+/// cancelled while waiting (that call never starts; unlike other running calls, it does not
+/// finish).
 fn interactive_loop(
-    mut next: impl FnMut() -> Option<Admission>,
+    mut next: impl FnMut() -> Option<NextStep>,
     mut reply: impl FnMut(Value),
     roots: &[PathBuf],
     storage_roots: &[PathBuf],
+    heavy: &figlens::heavy::HeavyGate,
 ) {
-    let mut carried = None;
+    let heavy_timeout = std::env::var("FIGLENS_HEAVY_WAIT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(std::time::Duration::from_millis)
+        .unwrap_or(std::time::Duration::from_secs(30));
+    let acquire = |call: &AdmittedCall| -> Result<figlens::heavy::HeavyPermit, Value> {
+        match heavy.acquire_interactive(heavy_timeout, || call.cancel().load(Ordering::SeqCst)) {
+            Ok(permit) => {
+                #[cfg(debug_assertions)]
+                test_hold("interactive");
+                Ok(permit)
+            }
+            Err(figlens::heavy::HeavyError::Cancelled) => Err(response(
+                &call.id,
+                tool_reply(
+                    call.call.name(),
+                    Err(contract::Failure::new(
+                        ErrorKind::Cancelled,
+                        "the call was cancelled while waiting for the heavy-work slot",
+                    )),
+                ),
+            )),
+            Err(figlens::heavy::HeavyError::Timeout) => Err(response(
+                &call.id,
+                tool_reply(
+                    call.call.name(),
+                    Err(contract::Failure::new(
+                        ErrorKind::WorkspaceBusy,
+                        "figlens is busy with a background index job or earlier call; this call did not start; retry after jobs status reports it finished",
+                    )),
+                ),
+            )),
+        }
+    };
+    let mut carried: Option<Box<AdmittedCall>> = None;
     loop {
-        let call = match if let Some(call) = carried.take() {
-            Some(Admission::Call(call))
+        let call = if let Some(call) = carried.take() {
+            call
         } else {
-            next()
-        } {
-            None => return,
-            Some(Admission::Call(call)) => call,
-            Some(Admission::Reply(value)) => {
+            match next() {
+                None => return,
+                Some(NextStep::DropWarm) => continue,
+                Some(NextStep::Item(Admission::Call(call))) => call,
+                Some(NextStep::Item(Admission::Reply(value))) => {
+                    reply(value);
+                    continue;
+                }
+                Some(NextStep::Item(_)) => continue,
+            }
+        };
+        let Some(path) = call.tree_source().map(Path::to_path_buf) else {
+            if call.requires_heavy() {
+                let _permit = match acquire(&call) {
+                    Ok(permit) => permit,
+                    Err(value) => {
+                        reply(value);
+                        continue;
+                    }
+                };
+                reply(call.execute(None, roots, storage_roots));
+            } else {
+                reply(call.execute(None, roots, storage_roots));
+            }
+            continue;
+        };
+        // Take the permit before rechecking authorization and reading the decode stamp, so a
+        // long wait cannot open a source that left the roots meanwhile or bind the new Tree to
+        // an old stamp. A source that cannot be stamped still runs inside the permit below.
+        let permit = match acquire(&call) {
+            Ok(permit) => permit,
+            Err(value) => {
                 reply(value);
                 continue;
             }
-            Some(_) => continue,
-        };
-        let Some(path) = call.tree_source() else {
-            reply(call.execute(None, roots, storage_roots));
-            continue;
-        };
-        let Some(stamp_at_open) = stamp(path) else {
-            reply(call.execute(None, roots, storage_roots));
-            continue;
         };
         if let Err(error) = call.recheck(roots) {
             reply(response(&call.id, tool_reply(call.call.name(), Err(error))));
             continue;
         }
+        let Some(stamp_at_open) = stamp(&path) else {
+            reply(call.execute(None, roots, storage_roots));
+            continue;
+        };
         #[cfg(test)]
         LOADS.with(Counter::bump);
-        let Ok(Ok(mut doc)) = std::panic::catch_unwind(|| Document::open(path)) else {
+        #[cfg(any(test, debug_assertions))]
+        let mut warm_observer = WarmTreeObserver::new();
+        // Declared before doc/message/tree so the warm flag clears only after the Tree's memory
+        // is dropped (Rust drops locals in reverse declaration order).
+        let warm = heavy.warm();
+        let Ok(Ok(mut doc)) = std::panic::catch_unwind(|| Document::open(&path)) else {
             reply(call.execute(None, roots, storage_roots));
             continue;
         };
@@ -1167,32 +1373,68 @@ fn interactive_loop(
             reply(call.execute(None, roots, storage_roots));
             continue;
         };
+        #[cfg(any(test, debug_assertions))]
+        warm_observer.created();
         reply(call.execute(
-            Some((path, &tree, Some(stamp_at_open))),
+            Some((path.as_path(), &tree, Some(stamp_at_open))),
             roots,
             storage_roots,
         ));
+        drop(call);
+        drop(permit);
         loop {
             match next() {
                 None => return,
-                Some(Admission::Reply(value)) => reply(value),
-                Some(Admission::Call(next_call)) => match next_call.tree_source() {
-                    None => reply(next_call.execute(None, roots, storage_roots)),
-                    Some(next_path) if next_path == path && stamp(path) == Some(stamp_at_open) => {
-                        reply(next_call.execute(
-                            Some((path, &tree, Some(stamp_at_open))),
-                            roots,
-                            storage_roots,
-                        ))
-                    }
-                    Some(_) => {
+                Some(NextStep::DropWarm) => {
+                    carried = None;
+                    break;
+                }
+                Some(NextStep::Item(Admission::Reply(value))) => reply(value),
+                Some(NextStep::Item(Admission::Call(next_call))) => {
+                    if let Some(next_path) = next_call.tree_source() {
+                        if next_path == path && stamp(&path) == Some(stamp_at_open) {
+                            // A background job waiting for the permit must get the warm Tree
+                            // dropped first rather than waiting on each other.
+                            if let Some(_permit) = heavy.try_acquire_interactive() {
+                                reply(next_call.execute(
+                                    Some((path.as_path(), &tree, Some(stamp_at_open))),
+                                    roots,
+                                    storage_roots,
+                                ));
+                            } else {
+                                carried = Some(next_call);
+                                break;
+                            }
+                        } else {
+                            carried = Some(next_call);
+                            break;
+                        }
+                    } else if next_call.decodes_own_tree() {
+                        // Leave the old Tree's scope before a cold call decodes its own copy.
                         carried = Some(next_call);
                         break;
+                    } else if next_call.requires_heavy() {
+                        if let Some(_permit) = heavy.try_acquire_interactive() {
+                            reply(next_call.execute(None, roots, storage_roots));
+                        } else {
+                            carried = Some(next_call);
+                            break;
+                        }
+                    } else {
+                        reply(next_call.execute(None, roots, storage_roots));
                     }
-                },
-                Some(_) => {}
+                }
+                Some(NextStep::Item(_)) => {}
             }
         }
+        // `tree`, `message`, `doc` and the `warm` guard drop here before the outer loop runs
+        // any carried call, so a carried cold call never overlaps the old Tree.
+        drop(tree);
+        drop(message);
+        drop(doc);
+        #[cfg(any(test, debug_assertions))]
+        drop(warm_observer);
+        drop(warm);
     }
 }
 
@@ -1245,7 +1487,7 @@ mod admission_tests;
 struct Counter(std::cell::RefCell<std::sync::Arc<std::sync::atomic::AtomicUsize>>);
 
 #[cfg(test)]
-type Shared = [std::sync::Arc<std::sync::atomic::AtomicUsize>; 3];
+type Shared = [std::sync::Arc<std::sync::atomic::AtomicUsize>; 5];
 
 #[cfg(test)]
 impl Counter {
@@ -1258,13 +1500,29 @@ impl Counter {
     fn bump(&self) {
         self.0.borrow().fetch_add(1, Ordering::SeqCst);
     }
+    fn max(&self, n: usize) {
+        self.0.borrow().fetch_max(n, Ordering::SeqCst);
+    }
     fn share() -> Shared {
-        [&PREPARATIONS, &PATH_CHECKS, &LOADS].map(|c| c.with(|c| c.0.borrow().clone()))
+        [
+            &PREPARATIONS,
+            &PATH_CHECKS,
+            &LOADS,
+            &COLD_TREE_LIVE,
+            &COLD_TREE_CHECKS,
+        ]
+        .map(|c| c.with(|c| c.0.borrow().clone()))
     }
     fn adopt(shared: Shared) {
-        for (c, s) in [&PREPARATIONS, &PATH_CHECKS, &LOADS]
-            .into_iter()
-            .zip(shared)
+        for (c, s) in [
+            &PREPARATIONS,
+            &PATH_CHECKS,
+            &LOADS,
+            &COLD_TREE_LIVE,
+            &COLD_TREE_CHECKS,
+        ]
+        .into_iter()
+        .zip(shared)
         {
             c.with(|c| *c.0.borrow_mut() = s);
         }
@@ -1276,6 +1534,8 @@ thread_local! {
     static PREPARATIONS: Counter = Counter::default();
     static PATH_CHECKS: Counter = Counter::default();
     static LOADS: Counter = Counter::default();
+    static COLD_TREE_LIVE: Counter = Counter::default();
+    static COLD_TREE_CHECKS: Counter = Counter::default();
 }
 
 #[cfg(test)]

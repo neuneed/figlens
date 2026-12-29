@@ -432,7 +432,8 @@ pub(crate) const V8: &str = "
 /// generation can drop the vectors nothing else uses; `model_layers` is each layer's published
 /// progress, written only by its embed job. An embed job (`kind` `embed`) names the generation
 /// and profile it embeds (`expected_gen`, `profile_id`) and has its own active slot per source,
-/// scope, generation and profile, so a text build never joins or waits behind a model job.
+/// scope, generation and profile, so admission is separate from a text build (neither joins the
+/// other); MCP execution still serializes them on the heavy-work gate.
 pub(crate) const V9: &str = "
     ALTER TABLE jobs ADD COLUMN profile_id TEXT;
     DROP INDEX jobs_active;

@@ -319,6 +319,65 @@ fn cache_carries_prepared_calls_once_and_recovers_from_source_changes() {
 }
 
 #[test]
+fn cold_search_usages_and_diff_drop_the_warm_tree_before_decoding() {
+    let dir = TestDir::new();
+    let file = fixture(&dir, "first.fig");
+    let other = fixture(&dir, "second.fig");
+    PREPARATIONS.with(|n| n.set(0));
+    LOADS.with(|n| n.set(0));
+    COLD_TREE_LIVE.with(|n| n.set(0));
+    COLD_TREE_CHECKS.with(|n| n.set(0));
+    let find = |id| call(json!(id), "find", json!({"file":file,"query":"First"}));
+    let search = call(json!(3), "search", json!({"file":file,"query":"First"}));
+    let usages = call(json!(5), "usages", json!({"file":file,"node":"0:1"}));
+    let diff = call(json!(7), "diff", json!({"old":file,"file":other}));
+    let input = [
+        find(1),
+        find(2),
+        search,
+        find(4),
+        usages,
+        find(6),
+        diff,
+        find(8),
+    ]
+    .join("\n")
+        + "\n";
+    let replies = replies(input.as_bytes(), &[]);
+    assert_eq!(replies.len(), 8);
+    for (index, reply) in replies.iter().enumerate() {
+        assert_eq!(
+            reply["result"]["isError"],
+            false,
+            "call {}: {reply}",
+            index + 1
+        );
+    }
+    // The first find loads once, the second find hits the same stamp; each cold
+    // search/usages/diff carries out of the old tree's scope, so the following find loads again.
+    LOADS.with(|n| assert_eq!(n.get(), 4));
+    // At each cold call's start, the previous warm Tree was already destructed (no live
+    // warm Tree on the lane thread), not merely counted as another load.
+    COLD_TREE_CHECKS.with(|n| assert_eq!(n.get(), 3));
+    COLD_TREE_LIVE.with(|n| assert_eq!(n.get(), 0));
+}
+
+#[test]
+fn same_file_find_still_uses_one_warm_tree_when_not_interrupted() {
+    let dir = TestDir::new();
+    let file = fixture(&dir, "first.fig");
+    LOADS.with(|n| n.set(0));
+    let find = |id| call(json!(id), "find", json!({"file":file,"query":"First"}));
+    let input = [find(1), find(2), find(3)].join("\n") + "\n";
+    let replies = replies(input.as_bytes(), &[]);
+    assert!(
+        replies.iter().all(|r| r["result"]["isError"] == false),
+        "{replies:?}"
+    );
+    LOADS.with(|n| assert_eq!(n.get(), 1));
+}
+
+#[test]
 fn unrooted_paths_preserve_relative_labels_missing_parents_and_symlinks() {
     let dir = TestDir::new();
     let file = fixture(&dir, "design.fig");

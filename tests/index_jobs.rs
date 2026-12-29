@@ -8,7 +8,8 @@ mod test_support;
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -162,6 +163,151 @@ fn worker_running(env: &Env, job: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn assert_reaped(status: &std::sync::Arc<std::sync::Mutex<Option<ExitStatus>>>) {
+    let status = status
+        .lock()
+        .unwrap_or_else(|_| panic!("MCP child status lock was poisoned"));
+    assert!(status.is_some(), "MCP child was not reaped");
+}
+
+#[cfg(all(unix, debug_assertions))]
+const HANDSHAKE_KILL_WAIT: Duration = Duration::from_secs(1);
+
+#[cfg(all(unix, debug_assertions))]
+const PID_RECORDING_SCRIPT: &str = r#"printf '%s' $$ > "$FIGLENS_TEST_PID_FILE".tmp && mv "$FIGLENS_TEST_PID_FILE".tmp "$FIGLENS_TEST_PID_FILE"; exec sleep 30"#;
+
+/// Owns the PID-handshake child from spawn until the test session takes it over, so a timeout,
+/// parse error or panic reaps it under a bounded deadline.
+#[cfg(all(unix, debug_assertions))]
+struct ProtectedChild {
+    child: Option<Child>,
+}
+
+#[cfg(all(unix, debug_assertions))]
+impl ProtectedChild {
+    fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn id(&self) -> u32 {
+        self.child.as_ref().expect("protected child").id()
+    }
+
+    fn into_child(mut self) -> Child {
+        self.child.take().expect("protected child")
+    }
+}
+
+#[cfg(all(unix, debug_assertions))]
+impl Drop for ProtectedChild {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let _ = child.kill();
+        let deadline = Instant::now() + HANDSHAKE_KILL_WAIT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                }
+            }
+        }
+    }
+}
+
+/// Waits for the atomically installed PID file; an existing empty or non-numeric file is a
+/// parse error, and a missing file is a bounded timeout.
+#[cfg(all(unix, debug_assertions))]
+fn read_recorded_pid_until(path: &Path, deadline: Instant) -> Result<u32, String> {
+    loop {
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                let pid = text.trim();
+                if pid.is_empty() {
+                    return Err(format!("recorded pid file {} is empty", path.display()));
+                }
+                return pid.parse::<u32>().map_err(|error| {
+                    format!(
+                        "recorded pid in {} was not numeric: {error}",
+                        path.display()
+                    )
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(format!(
+                        "timed out waiting for child to record its pid in {}",
+                        path.display()
+                    ));
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "cannot read recorded pid {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn pid_recording_child_with(
+    dir: &TestDir,
+    name: &str,
+    script: &str,
+    timeout: Duration,
+) -> Result<(Child, u32), (String, u32)> {
+    let pid_file = dir.join(name);
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", script])
+        .env("FIGLENS_TEST_PID_FILE", &pid_file)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let child = command.spawn().unwrap();
+    let protected = ProtectedChild::new(child);
+    let pid = protected.id();
+    match read_recorded_pid_until(&pid_file, Instant::now() + timeout) {
+        Ok(recorded) if recorded == pid => Ok((protected.into_child(), pid)),
+        Ok(recorded) => Err((
+            format!("recorded pid {recorded} does not match spawned child {pid}"),
+            pid,
+        )),
+        Err(error) => Err((error, pid)),
+    }
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn pid_recording_child(dir: &TestDir, name: &str) -> (Child, u32) {
+    pid_recording_child_with(dir, name, PID_RECORDING_SCRIPT, Duration::from_secs(2))
+        .unwrap_or_else(|(error, _)| panic!("{error}"))
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn scripted_child(script: &str) -> Child {
+    Command::new("sh")
+        .args(["-c", script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
 }
 
 fn ids(reply: &Value) -> Vec<&str> {
@@ -436,11 +582,86 @@ fn a_source_removed_and_added_during_a_build_is_not_published_by_that_build() {
     assert_eq!(search["state"], "not_prepared", "{search}");
 }
 
-/// One MCP server session; requests are answered by id.
+const MCP_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const MCP_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+const MCP_KILL_TIMEOUT: Duration = Duration::from_secs(1);
+
+enum LineEvent {
+    Line(String),
+    Error(String),
+}
+
+/// The outcome of one bounded reply read. A reader I/O error is distinct from clean EOF.
+enum McpEvent {
+    Reply(Value),
+    Eof,
+    Error(String),
+    Timeout,
+}
+
+fn read_event_from(events: &Receiver<LineEvent>, deadline: Instant) -> McpEvent {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return McpEvent::Timeout;
+    }
+    match events.recv_timeout(remaining) {
+        Ok(LineEvent::Line(line)) => match serde_json::from_str(&line) {
+            Ok(reply) => McpEvent::Reply(reply),
+            Err(error) => McpEvent::Error(format!("MCP output was not JSON: {error}: {line}")),
+        },
+        Ok(LineEvent::Error(error)) => McpEvent::Error(error),
+        Err(RecvTimeoutError::Disconnected) => McpEvent::Eof,
+        Err(RecvTimeoutError::Timeout) => McpEvent::Timeout,
+    }
+}
+
+fn drain_events_until(
+    events: &Receiver<LineEvent>,
+    deadline: Instant,
+) -> Result<Vec<Value>, String> {
+    let mut replies = Vec::new();
+    loop {
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for MCP output EOF".to_owned());
+        }
+        match read_event_from(events, deadline) {
+            McpEvent::Reply(reply) => replies.push(reply),
+            McpEvent::Eof => return Ok(replies),
+            McpEvent::Error(error) => {
+                return Err(format!("{error} while reading MCP output to EOF"));
+            }
+            McpEvent::Timeout => {
+                return Err("timed out waiting for MCP output EOF".to_owned());
+            }
+        }
+    }
+}
+
+enum WriterCommand {
+    Send {
+        line: String,
+        done: std::sync::mpsc::Sender<Result<(), String>>,
+    },
+    Close {
+        done: std::sync::mpsc::Sender<()>,
+    },
+}
+
+/// One MCP server session; requests are answered by id. A reader thread decouples stdout from
+/// tests so reply waits can be bounded without blocking the test thread; a writer thread makes
+/// sends bounded too. Every wait uses an absolute deadline, and shutdown kills and reaps a
+/// child that does not exit within its bound.
 struct Mcp {
     child: Child,
-    lines: BufReader<std::process::ChildStdout>,
+    lines: Receiver<LineEvent>,
+    writer: Option<std::sync::mpsc::Sender<WriterCommand>>,
     next: u64,
+    status: Option<ExitStatus>,
+    reaped: std::sync::Arc<std::sync::Mutex<Option<ExitStatus>>>,
+}
+
+fn spawn_test_thread(task: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    std::thread::Builder::new().spawn(task).map(|_| ())
 }
 
 impl Mcp {
@@ -460,53 +681,341 @@ impl Mcp {
     }
 
     fn spawn(mut command: Command) -> Self {
-        let mut child = command
+        let child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let lines = BufReader::new(child.stdout.take().unwrap());
-        Self {
+        Self::from_child(child)
+    }
+
+    fn from_child(child: Child) -> Self {
+        Self::from_child_with(child, &mut spawn_test_thread)
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    fn from_child_with(
+        child: Child,
+        spawn_thread: &mut dyn FnMut(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    ) -> Result<Self, String> {
+        let (event_tx, events) = std::sync::mpsc::channel::<LineEvent>();
+        let (writer, commands) = std::sync::mpsc::channel::<WriterCommand>();
+        // Protect the child with the RAII session before taking pipes or creating threads.
+        let mut session = Self {
             child,
-            lines,
+            lines: events,
+            writer: None,
             next: 0,
+            status: None,
+            reaped: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        };
+        let Some(stdout) = session.child.stdout.take() else {
+            session.abort_spawn();
+            return Err("MCP stdout was not piped".to_owned());
+        };
+        let reader_task: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if line.ends_with('\n') {
+                            line.pop();
+                            if line.ends_with('\r') {
+                                line.pop();
+                            }
+                        }
+                        if event_tx.send(LineEvent::Line(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = event_tx
+                            .send(LineEvent::Error(format!("MCP output read failed: {error}")));
+                        break;
+                    }
+                }
+            }
+        });
+        if let Err(error) = spawn_thread(reader_task) {
+            session.abort_spawn();
+            return Err(format!("cannot start MCP reader thread: {error}"));
+        }
+        let Some(stdin) = session.child.stdin.take() else {
+            session.abort_spawn();
+            return Err("MCP stdin was not piped".to_owned());
+        };
+        let writer_task: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let mut stdin = stdin;
+            while let Ok(command) = commands.recv() {
+                match command {
+                    WriterCommand::Send { line, done } => {
+                        let result = writeln!(stdin, "{line}")
+                            .and_then(|_| stdin.flush())
+                            .map_err(|error| format!("MCP stdin write failed: {error}"));
+                        let _ = done.send(result);
+                    }
+                    WriterCommand::Close { done } => {
+                        drop(stdin);
+                        let _ = done.send(());
+                        return;
+                    }
+                }
+            }
+        });
+        if let Err(error) = spawn_thread(writer_task) {
+            session.abort_spawn();
+            return Err(format!("cannot start MCP writer thread: {error}"));
+        }
+        session.writer = Some(writer);
+        Ok(session)
+    }
+
+    fn abort_spawn(&mut self) {
+        self.writer = None;
+        self.terminate_until(Instant::now() + MCP_KILL_TIMEOUT);
+    }
+
+    fn set_status(&mut self, status: ExitStatus) {
+        self.status = Some(status);
+        if let Ok(mut shared) = self.reaped.lock() {
+            *shared = Some(status);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn reaped_handle(&self) -> std::sync::Arc<std::sync::Mutex<Option<ExitStatus>>> {
+        self.reaped.clone()
+    }
+
+    fn send_until(&mut self, message: Value, deadline: Instant) -> Result<(), String> {
+        let Some(writer) = self.writer.clone() else {
+            return Err("MCP stdin is closed".to_owned());
+        };
+        if deadline.saturating_duration_since(Instant::now()).is_zero() {
+            self.terminate_until(Instant::now() + MCP_KILL_TIMEOUT);
+            return Err("timed out sending MCP message".to_owned());
+        }
+        let (done, result) = std::sync::mpsc::channel();
+        if writer
+            .send(WriterCommand::Send {
+                line: message.to_string(),
+                done,
+            })
+            .is_err()
+        {
+            self.terminate_until(Instant::now() + MCP_KILL_TIMEOUT);
+            return Err("MCP stdin writer ended".to_owned());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            self.terminate_until(Instant::now() + MCP_KILL_TIMEOUT);
+            return Err("timed out sending MCP message".to_owned());
+        }
+        match result.recv_timeout(remaining) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                self.terminate_until(Instant::now() + MCP_KILL_TIMEOUT);
+                Err(error)
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                self.terminate_until(Instant::now() + MCP_KILL_TIMEOUT);
+                Err("timed out sending MCP message".to_owned())
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                self.terminate_until(Instant::now() + MCP_KILL_TIMEOUT);
+                Err("MCP stdin writer ended".to_owned())
+            }
         }
     }
 
     fn send(&mut self, message: Value) {
-        let stdin = self.child.stdin.as_mut().unwrap();
-        writeln!(stdin, "{message}").unwrap();
-        stdin.flush().unwrap();
+        let deadline = Instant::now() + MCP_IO_TIMEOUT;
+        if let Err(error) = self.send_until(message, deadline) {
+            panic!("{error}");
+        }
     }
 
-    fn read(&mut self) -> Value {
-        let mut line = String::new();
-        self.lines.read_line(&mut line).unwrap();
-        serde_json::from_str(&line).unwrap()
+    fn read_event(&mut self, deadline: Instant) -> McpEvent {
+        read_event_from(&self.lines, deadline)
+    }
+
+    fn poll_exit_until(&mut self, deadline: Instant) -> Result<ExitStatus, String> {
+        if let Some(status) = self.status {
+            return Ok(status);
+        }
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    self.set_status(status);
+                    return Ok(status);
+                }
+                Ok(None) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err("timed out waiting for MCP server exit".to_owned());
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(2)));
+                }
+                Err(error) => return Err(format!("MCP server wait failed: {error}")),
+            }
+        }
+    }
+
+    fn terminate_until(&mut self, deadline: Instant) {
+        if self.status.is_none() {
+            let _ = self.child.kill();
+            let _ = self.poll_exit_until(deadline);
+        }
+        self.writer = None;
+    }
+
+    fn close_stdin_until(&mut self, deadline: Instant) -> Result<(), String> {
+        let Some(writer) = self.writer.take() else {
+            return Ok(());
+        };
+        let (done, ack) = std::sync::mpsc::channel();
+        if writer.send(WriterCommand::Close { done }).is_err() {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            self.terminate_until(Instant::now() + MCP_KILL_TIMEOUT);
+            return Err("timed out closing MCP stdin".to_owned());
+        }
+        match ack.recv_timeout(remaining) {
+            Ok(()) => Ok(()),
+            Err(RecvTimeoutError::Timeout) => {
+                self.terminate_until(Instant::now() + MCP_KILL_TIMEOUT);
+                Err("timed out closing MCP stdin".to_owned())
+            }
+            Err(RecvTimeoutError::Disconnected) => Ok(()),
+        }
+    }
+
+    fn read_until(&mut self, what: &str, deadline: Instant) -> Result<Value, String> {
+        match self.read_event(deadline) {
+            McpEvent::Reply(reply) => Ok(reply),
+            McpEvent::Eof => {
+                self.terminate_until(Instant::now() + MCP_KILL_TIMEOUT);
+                Err(format!("MCP output ended while waiting for {what}"))
+            }
+            McpEvent::Error(error) => {
+                self.terminate_until(Instant::now() + MCP_KILL_TIMEOUT);
+                Err(format!("{error} while waiting for {what}"))
+            }
+            McpEvent::Timeout => {
+                self.terminate_until(Instant::now() + MCP_KILL_TIMEOUT);
+                Err(format!("timed out waiting for {what}"))
+            }
+        }
+    }
+
+    fn wait_reply_until(&mut self, id: u64, deadline: Instant) -> Result<Value, String> {
+        match self.read_event(deadline) {
+            McpEvent::Reply(reply) if reply["id"].as_u64() == Some(id) => Ok(reply),
+            McpEvent::Reply(reply) => {
+                let message = format!("unexpected MCP reply while waiting for id {id}: {reply}");
+                self.terminate_until(Instant::now() + MCP_KILL_TIMEOUT);
+                Err(message)
+            }
+            McpEvent::Eof => {
+                self.terminate_until(Instant::now() + MCP_KILL_TIMEOUT);
+                Err(format!("MCP output ended before reply id {id}"))
+            }
+            McpEvent::Error(error) => {
+                self.terminate_until(Instant::now() + MCP_KILL_TIMEOUT);
+                Err(format!("{error} while waiting for MCP reply id {id}"))
+            }
+            McpEvent::Timeout => {
+                self.terminate_until(Instant::now() + MCP_KILL_TIMEOUT);
+                Err(format!("timed out waiting for MCP reply id {id}"))
+            }
+        }
+    }
+
+    fn call_until(
+        &mut self,
+        tool: &str,
+        arguments: Value,
+        deadline: Instant,
+    ) -> Result<Value, String> {
+        self.next += 1;
+        let id = self.next;
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments}});
+        self.send_until(request, deadline)?;
+        let reply = self.wait_reply_until(id, deadline)?;
+        Ok(reply["result"].clone())
     }
 
     fn call(&mut self, tool: &str, arguments: Value) -> Value {
-        self.next += 1;
-        let request = json!({"jsonrpc": "2.0", "id": self.next, "method": "tools/call",
-            "params": {"name": tool, "arguments": arguments}});
-        let stdin = self.child.stdin.as_mut().unwrap();
-        writeln!(stdin, "{request}").unwrap();
-        stdin.flush().unwrap();
-        loop {
-            let mut line = String::new();
-            self.lines.read_line(&mut line).unwrap();
-            let reply: Value = serde_json::from_str(&line).unwrap();
-            if reply["id"] == self.next {
-                return reply["result"].clone();
+        let deadline = Instant::now() + MCP_IO_TIMEOUT;
+        self.call_until(tool, arguments, deadline)
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// Reads every remaining output line until EOF within the absolute deadline; a timeout,
+    /// read error, or malformed output kills and reaps the server instead of hanging.
+    fn read_to_eof_until(&mut self, what: &str, deadline: Instant) -> Result<Vec<Value>, String> {
+        match drain_events_until(&self.lines, deadline) {
+            Ok(replies) => Ok(replies),
+            Err(error) => {
+                self.terminate_until(Instant::now() + MCP_KILL_TIMEOUT);
+                Err(format!("{error} while waiting for {what}"))
             }
         }
+    }
+
+    /// Waits for the reply of `id` within the absolute deadline, rejecting any other reply.
+    #[cfg(debug_assertions)]
+    fn wait_reply_within(&mut self, id: u64, deadline: Instant) -> Result<Value, String> {
+        self.wait_reply_until(id, deadline)
+    }
+
+    /// Waits for the reply of `id` within the absolute deadline, panicking after cleanup.
+    #[cfg(debug_assertions)]
+    fn reply_within(&mut self, id: u64, deadline: Instant) -> Value {
+        self.wait_reply_within(id, deadline)
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// Waits for server exit within the absolute deadline; kills and reaps it on timeout.
+    #[cfg(debug_assertions)]
+    fn wait_exit_within(&mut self, what: &str, deadline: Instant) -> ExitStatus {
+        match self.poll_exit_until(deadline) {
+            Ok(status) => status,
+            Err(error) => {
+                self.terminate_until(Instant::now() + MCP_KILL_TIMEOUT);
+                panic!("{error} while waiting for {what}");
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn fail(&mut self, message: impl Into<String>) -> ! {
+        let message = message.into();
+        self.terminate_until(Instant::now() + MCP_KILL_TIMEOUT);
+        panic!("{message}");
     }
 }
 
 impl Drop for Mcp {
     fn drop(&mut self) {
-        drop(self.child.stdin.take());
-        let _ = self.child.wait();
+        if self.status.is_none() {
+            let deadline = Instant::now() + MCP_CLOSE_TIMEOUT;
+            if self.close_stdin_until(deadline).is_ok() {
+                let _ = self.poll_exit_until(deadline);
+            }
+            if self.status.is_none() {
+                self.terminate_until(Instant::now() + MCP_KILL_TIMEOUT);
+            }
+        }
+        self.writer = None;
+        if let Ok(mut shared) = self.reaped.lock() {
+            *shared = self.status;
+        }
     }
 }
 
@@ -712,18 +1221,13 @@ fn mcp_builds_in_the_background_and_answers_status_and_search_meanwhile() {
     let gate = env.gate("parse.hold");
     // The server's worker inherits its environment, so the hold applies to its build.
     drop(mcp);
-    let mut child = env
+    let child = env
         .command(&["mcp"], Some(("parse", &gate)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let lines = BufReader::new(child.stdout.take().unwrap());
-    mcp = Mcp {
-        child,
-        lines,
-        next: 0,
-    };
+    mcp = Mcp::from_child(child);
     let started = mcp.call(
         "index",
         json!({"action": "prepare", "file": file, "scope": "0:0"}),
@@ -770,6 +1274,917 @@ fn mcp_builds_in_the_background_and_answers_status_and_search_meanwhile() {
         ids(&found["structuredContent"]),
         ids(&stateless["structuredContent"])
     );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn mcp_rejects_interactive_decode_behind_background_job_and_keeps_control_responsive() {
+    let env = Env::new();
+    let fig = env.fig("a.fig");
+    let file = fig.to_str().unwrap();
+    let gate = env.gate("parse.hold");
+    let mut command = env.command(&["mcp"], Some(("parse", &gate)));
+    // Keep the interactive heavy-work wait short so the busy reply is observable quickly.
+    command.env("FIGLENS_HEAVY_WAIT_MS", "250");
+    let mut mcp = Mcp::spawn(command);
+    let started = mcp.call(
+        "index",
+        json!({"action": "prepare", "file": file, "scope": "0:0"}),
+    );
+    assert_eq!(started["isError"], false, "{started}");
+    let job = started["structuredContent"]["job"]["jobId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wait_for("the build to start", || {
+        mcp.call("jobs", json!({"action": "status", "jobId": job}))["structuredContent"]["stage"]
+            == "parse"
+    });
+    // The background job holds the process-wide heavy permit. An interactive design decode
+    // waits its bounded slot time and returns retryable workspace_busy instead of overlapping.
+    let start = Instant::now();
+    let blocked = mcp.call("find", json!({"file": file, "query": "first"}));
+    let waited = start.elapsed();
+    assert_eq!(
+        blocked["_meta"]["figlens"]["code"], "workspace_busy",
+        "{blocked}"
+    );
+    assert!(
+        waited >= Duration::from_millis(150) && waited < Duration::from_secs(3),
+        "waited {waited:?}"
+    );
+    // A path that cannot be stamped (missing here) still goes through the heavy gate; it must
+    // not slip past a background job holding the permit.
+    let missing = env.dir.join("missing.fig");
+    let started = Instant::now();
+    let missing_reply = mcp.call("find", json!({"file": missing, "query": "first"}));
+    assert_eq!(
+        missing_reply["_meta"]["figlens"]["code"], "workspace_busy",
+        "{missing_reply}"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(150),
+        "missing-stamp call bypassed the heavy gate: {:?}",
+        started.elapsed()
+    );
+    // jobs status and cancel are on the control lane and keep answering while the job runs.
+    let status = mcp.call("jobs", json!({"action": "status", "jobId": job}));
+    assert_eq!(status["structuredContent"]["stage"], "parse", "{status}");
+    let cancelled = mcp.call("jobs", json!({"action": "cancel", "jobId": job}));
+    assert_eq!(
+        cancelled["structuredContent"]["state"], "cancelled",
+        "{cancelled}"
+    );
+    assert!(!worker_running(&env, &job));
+    std::fs::remove_file(&gate).unwrap();
+    wait_for("the background job to release the heavy permit", || {
+        let reply = mcp.call("find", json!({"file": file, "query": "first"}));
+        reply["isError"] == false
+    });
+    drop(mcp);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn mcp_huge_heavy_wait_does_not_overflow_and_waiting_call_cancels() {
+    let env = Env::new();
+    let fig = env.fig("a.fig");
+    let file = fig.to_str().unwrap();
+    let gate = env.gate("parse.hold");
+    let wait = env.dir.join("heavy.wait");
+    let reached = PathBuf::from(format!("{}.reached", wait.display()));
+    let mut command = env.command(&["mcp"], Some(("parse", &gate)));
+    command.env("FIGLENS_HEAVY_WAIT_MS", "18446744073709551615");
+    command.env("FIGLENS_TEST_HEAVY_WAIT", &wait);
+    let mut mcp = Mcp::spawn(command);
+    let started = mcp.call(
+        "index",
+        json!({"action": "prepare", "file": file, "scope": "0:0"}),
+    );
+    assert_eq!(started["isError"], false, "{started}");
+    let job = started["structuredContent"]["job"]["jobId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wait_for("the build to start", || {
+        mcp.call("jobs", json!({"action": "status", "jobId": job}))["structuredContent"]["stage"]
+            == "parse"
+    });
+    let find_id = 1000u64;
+    mcp.send(
+        json!({"jsonrpc": "2.0", "id": find_id, "method": "tools/call",
+        "params": {"name": "find", "arguments": {"file": file, "query": "first"}}}),
+    );
+    // A marker written after the first free-permit attempt failed proves the interactive call
+    // actually entered the heavy wait rather than only being queued by the reader.
+    wait_for("find to enter the heavy wait", || reached.exists());
+    let cancel_deadline = Instant::now() + Duration::from_secs(5);
+    mcp.send_until(
+        json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": {"requestId": find_id}}),
+        cancel_deadline,
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    let reply = mcp.reply_within(find_id, cancel_deadline);
+    assert_eq!(
+        reply["result"]["_meta"]["figlens"]["code"], "cancelled",
+        "{reply}"
+    );
+    let cancelled = mcp.call("jobs", json!({"action": "cancel", "jobId": job}));
+    assert_eq!(
+        cancelled["structuredContent"]["state"], "cancelled",
+        "{cancelled}"
+    );
+    assert!(!worker_running(&env, &job));
+    std::fs::remove_file(&gate).unwrap();
+    let recover_id = 1001u64;
+    let recover_deadline = Instant::now() + Duration::from_secs(5);
+    mcp.send_until(
+        json!({"jsonrpc": "2.0", "id": recover_id, "method": "tools/call",
+        "params": {"name": "find", "arguments": {"file": file, "query": "first"}}}),
+        recover_deadline,
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    let recovered = mcp.reply_within(recover_id, recover_deadline);
+    assert_eq!(recovered["result"]["isError"], false, "{recovered}");
+    drop(mcp);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn mcp_delayed_admission_queued_cancel_has_no_reply() {
+    let env = Env::new();
+    let fig = env.fig("a.fig");
+    let file = fig.to_str().unwrap();
+    let hold = env.gate("interactive.hold");
+    let mut command = env.command(&["mcp"], None);
+    command.env(
+        "FIGLENS_TEST_HOLD",
+        format!("interactive:{}", hold.display()),
+    );
+    let mut mcp = Mcp::spawn(command);
+    let send_deadline = Instant::now() + Duration::from_secs(5);
+    mcp.send_until(
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "find", "arguments": {"file": file, "query": "first"}}}),
+        send_deadline,
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    let reached = hold.with_extension("hold.reached");
+    wait_for("first interactive call to reach its hold", || {
+        reached.exists()
+    });
+    // The first call blocks the interactive lane before admission of the second, while the
+    // reader still parses later lines and answers ping.
+    for message in [
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "find", "arguments": {"file": file, "query": "first"}}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": {"requestId": 2}}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "find", "arguments": {"file": file, "query": "first"}}}),
+        json!({"jsonrpc": "2.0", "id": 1001, "method": "ping"}),
+    ] {
+        if let Err(error) = mcp.send_until(message, send_deadline) {
+            mcp.fail(error);
+        }
+    }
+    // The very first output while the hold is active must be ping; read it directly rather
+    // than through a helper that could skip an early reply for the cancelled id 2.
+    let ping = match mcp.read_until("ping reply id 1001", send_deadline) {
+        Ok(ping) => ping,
+        Err(error) => mcp.fail(error),
+    };
+    if let Err(error) = validate_delayed_cancel_ping(&ping) {
+        mcp.fail(error);
+    }
+    let mut transcript = vec![ping];
+    std::fs::remove_file(&hold).unwrap();
+    let finish_deadline = Instant::now() + Duration::from_secs(5);
+    let mut seen = Vec::new();
+    while !seen.contains(&1) || !seen.contains(&3) {
+        let reply = match mcp.read_until("replies 1 and 3", finish_deadline) {
+            Ok(reply) => reply,
+            Err(error) => mcp.fail(error),
+        };
+        let Some(id) = reply["id"].as_u64() else {
+            mcp.fail(format!("reply without numeric id: {reply}"));
+        };
+        if id == 2 {
+            mcp.fail(format!("queued cancelled call replied: {reply}"));
+        }
+        if id != 1 && id != 3 {
+            mcp.fail(format!("unexpected reply id {id}: {reply}"));
+        }
+        if seen.contains(&id) {
+            mcp.fail(format!("duplicate interactive reply id {id}: {reply}"));
+        }
+        if reply["result"]["isError"] != false {
+            mcp.fail(format!("interactive reply {id} failed: {reply}"));
+        }
+        seen.push(id);
+        transcript.push(reply);
+    }
+    // Close stdin and check every remaining line until EOF, including any late reply after
+    // replies 1 and 3; close, drain and exit share one absolute deadline.
+    if let Err(error) = mcp.close_stdin_until(finish_deadline) {
+        mcp.fail(error);
+    }
+    let tail = match mcp.read_to_eof_until("MCP output EOF", finish_deadline) {
+        Ok(tail) => tail,
+        Err(error) => mcp.fail(error),
+    };
+    transcript.extend(tail);
+    let status = mcp.wait_exit_within("MCP server exit after stdin EOF", finish_deadline);
+    if !status.success() {
+        mcp.fail(format!("MCP server exited with {status}"));
+    }
+    if let Err(error) = validate_delayed_cancel_transcript(&transcript) {
+        mcp.fail(error);
+    }
+}
+
+/// The delayed-cancel transcript must start with ping id 1001, then contain only successful
+/// interactive replies 1 and 3; a reply for the queued cancelled id 2 is forbidden at any
+/// position, including after the expected replies.
+#[cfg(debug_assertions)]
+fn validate_delayed_cancel_ping(ping: &Value) -> Result<(), String> {
+    if ping["id"].as_u64() != Some(1001) || ping["result"] != json!({}) {
+        return Err(format!("first reply was not ping id 1001: {ping}"));
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+fn validate_delayed_cancel_transcript(replies: &[Value]) -> Result<(), String> {
+    let Some((ping, rest)) = replies.split_first() else {
+        return Err("no replies were read".to_owned());
+    };
+    validate_delayed_cancel_ping(ping)?;
+    let mut seen = Vec::new();
+    for reply in rest {
+        let id = reply["id"]
+            .as_u64()
+            .ok_or_else(|| format!("reply without numeric id: {reply}"))?;
+        if id == 2 {
+            return Err(format!("queued cancelled call replied: {reply}"));
+        }
+        if id != 1 && id != 3 {
+            return Err(format!("unexpected reply id {id}: {reply}"));
+        }
+        if reply["result"]["isError"] != false {
+            return Err(format!("interactive reply {id} failed: {reply}"));
+        }
+        seen.push(id);
+    }
+    seen.sort_unstable();
+    if seen != [1, 3] {
+        return Err(format!(
+            "expected interactive replies 1 and 3, saw {seen:?}"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn mcp_delayed_cancel_transcript_rejects_early_and_late_extra_replies() {
+    let ping = json!({"jsonrpc": "2.0", "id": 1001, "result": {}});
+    let first = json!({"jsonrpc": "2.0", "id": 1, "result": {"isError": false}});
+    let third = json!({"jsonrpc": "2.0", "id": 3, "result": {"isError": false}});
+    let cancelled = json!({"jsonrpc": "2.0", "id": 2, "result": {"isError": false}});
+    assert!(
+        validate_delayed_cancel_transcript(&[ping.clone(), first.clone(), third.clone()]).is_ok()
+    );
+    let early = validate_delayed_cancel_transcript(&[
+        cancelled.clone(),
+        ping.clone(),
+        first.clone(),
+        third.clone(),
+    ])
+    .unwrap_err();
+    assert!(early.contains("first reply was not ping"), "{early}");
+    let late = validate_delayed_cancel_transcript(&[
+        ping.clone(),
+        first.clone(),
+        third.clone(),
+        cancelled.clone(),
+    ])
+    .unwrap_err();
+    assert!(late.contains("queued cancelled call replied"), "{late}");
+    let duplicate = validate_delayed_cancel_transcript(&[
+        ping.clone(),
+        first.clone(),
+        first.clone(),
+        third.clone(),
+    ])
+    .unwrap_err();
+    assert!(
+        duplicate.contains("expected interactive replies 1 and 3"),
+        "{duplicate}"
+    );
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn mcp_bounded_reply_timeout_kills_and_reaps_a_silent_child() {
+    let child = Command::new("sleep")
+        .arg("30")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut mcp = Mcp::from_child(child);
+    let reaped = mcp.reaped_handle();
+    assert!(
+        mcp.child.try_wait().unwrap().is_none(),
+        "silent child did not start"
+    );
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(150);
+    let error = mcp.wait_reply_within(1, deadline).unwrap_err();
+    assert!(
+        error.contains("timed out waiting for MCP reply id 1"),
+        "{error}"
+    );
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_millis(120), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    assert!(
+        mcp.child.try_wait().unwrap().is_some(),
+        "timed-out child was not reaped"
+    );
+    assert_reaped(&reaped);
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn mcp_bounded_send_timeout_kills_and_reaps_a_child_that_does_not_read() {
+    let child = Command::new("sleep")
+        .arg("30")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut mcp = Mcp::from_child(child);
+    let reaped = mcp.reaped_handle();
+    let started = Instant::now();
+    let error = mcp
+        .send_until(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "ping",
+                "params": {"padding": "x".repeat(1_000_000)}}),
+            started + Duration::from_millis(150),
+        )
+        .unwrap_err();
+    assert!(error.contains("timed out sending MCP message"), "{error}");
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_millis(120), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    assert_reaped(&reaped);
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn mcp_drop_is_bounded_and_reaps_a_child_that_refuses_exit_after_reply() {
+    let child =
+        scripted_child(r#"printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'; exec sleep 30"#);
+    let mut mcp = Mcp::from_child(child);
+    let reaped = mcp.reaped_handle();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let reply = mcp.reply_within(1, deadline);
+    assert_eq!(reply["result"], json!({}));
+    assert!(
+        mcp.child.try_wait().unwrap().is_none(),
+        "child exited before Drop"
+    );
+    let started = Instant::now();
+    drop(mcp);
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(4), "Drop hung: {elapsed:?}");
+    assert_reaped(&reaped);
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn mcp_repeated_reply_is_rejected_and_reaps_child() {
+    let child = scripted_child(
+        r#"printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"isError":false}}' '{"jsonrpc":"2.0","id":1,"result":{"isError":false}}'; exec sleep 30"#,
+    );
+    let mut mcp = Mcp::from_child(child);
+    let reaped = mcp.reaped_handle();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let first = mcp
+        .call_until("jobs", json!({"action": "status", "jobId": "x"}), deadline)
+        .unwrap();
+    assert_eq!(first["isError"], false, "{first}");
+    let started = Instant::now();
+    let error = mcp
+        .call_until(
+            "jobs",
+            json!({"action": "status", "jobId": "x"}),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap_err();
+    assert!(
+        error.contains("unexpected MCP reply while waiting for id 2"),
+        "{error}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_reaped(&reaped);
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn mcp_read_error_is_not_treated_as_eof_and_reaps_child() {
+    let child = scripted_child(r#"printf '\377\n'; exec sleep 30"#);
+    let mut mcp = Mcp::from_child(child);
+    let reaped = mcp.reaped_handle();
+    let started = Instant::now();
+    let error = mcp
+        .read_to_eof_until("MCP output EOF", Instant::now() + Duration::from_secs(3))
+        .unwrap_err();
+    assert!(
+        error.contains("MCP output read failed"),
+        "read error looked like EOF: {error}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert_reaped(&reaped);
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn mcp_reader_thread_spawn_failure_reaps_child() {
+    let dir = TestDir::new();
+    let (child, pid) = pid_recording_child(&dir, "reader-fail.pid");
+    let mut calls = 0usize;
+    let mut spawn_thread = |task: Box<dyn FnOnce() + Send>| -> std::io::Result<()> {
+        calls += 1;
+        drop(task);
+        Err(std::io::Error::other(
+            "injected reader thread spawn failure",
+        ))
+    };
+    let started = Instant::now();
+    let error = Mcp::from_child_with(child, &mut spawn_thread)
+        .err()
+        .expect("reader thread spawn failure must fail MCP construction");
+    let elapsed = started.elapsed();
+    assert_eq!(calls, 1, "reader spawn was not the first attempt");
+    assert!(error.contains("reader thread"), "{error}");
+    assert!(
+        !test_pid_exists(pid),
+        "child {pid} remained after reader thread failure"
+    );
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn mcp_writer_thread_spawn_failure_reaps_child() {
+    let dir = TestDir::new();
+    let (child, pid) = pid_recording_child(&dir, "writer-fail.pid");
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let mut calls = 0usize;
+    let mut spawn_thread = |task: Box<dyn FnOnce() + Send>| -> std::io::Result<()> {
+        calls += 1;
+        if calls == 1 {
+            let done = done_tx.clone();
+            std::thread::Builder::new()
+                .spawn(move || {
+                    task();
+                    let _ = done.send(());
+                })
+                .map(|_| ())
+        } else {
+            drop(task);
+            Err(std::io::Error::other(
+                "injected writer thread spawn failure",
+            ))
+        }
+    };
+    let started = Instant::now();
+    let error = Mcp::from_child_with(child, &mut spawn_thread)
+        .err()
+        .expect("writer thread spawn failure must fail MCP construction");
+    let elapsed = started.elapsed();
+    assert_eq!(
+        calls, 2,
+        "reader then writer thread spawn must be attempted"
+    );
+    assert!(error.contains("writer thread"), "{error}");
+    assert!(
+        done_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+        "reader thread did not stop after cleanup"
+    );
+    assert!(
+        !test_pid_exists(pid),
+        "child {pid} remained after writer thread failure"
+    );
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn pid_recording_handshake_rejects_empty_file_and_timeout_with_bounded_reap() {
+    let dir = TestDir::new();
+    let started = Instant::now();
+    let (error, pid) = pid_recording_child_with(
+        &dir,
+        "empty.pid",
+        r#": > "$FIGLENS_TEST_PID_FILE"; exec sleep 30"#,
+        Duration::from_secs(2),
+    )
+    .expect_err("an empty pid file must fail the handshake");
+    assert!(error.contains("is empty"), "{error}");
+    assert!(!test_pid_exists(pid), "empty-pid child {pid} remained");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+
+    let started = Instant::now();
+    let (error, pid) = pid_recording_child_with(
+        &dir,
+        "missing.pid",
+        "exec sleep 30",
+        Duration::from_millis(300),
+    )
+    .expect_err("a missing pid file must time out");
+    assert!(
+        error.contains("timed out waiting for child to record its pid"),
+        "{error}"
+    );
+    assert!(!test_pid_exists(pid), "timed-out child {pid} remained");
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn mcp_expired_deadline_does_not_consume_repeated_responses() {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    for _ in 0..64 {
+        sender
+            .send(LineEvent::Line(
+                json!({"jsonrpc": "2.0", "id": 1, "result": {}}).to_string(),
+            ))
+            .unwrap();
+    }
+    let deadline = Instant::now() - Duration::from_millis(1);
+    let started = Instant::now();
+    let error = drain_events_until(&receiver, deadline).unwrap_err();
+    assert!(
+        error.contains("timed out waiting for MCP output EOF"),
+        "{error}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(
+        matches!(receiver.try_recv(), Ok(LineEvent::Line(_))),
+        "expired deadline consumed a queued reply"
+    );
+    drop(sender);
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn mcp_control_lane_answers_jobs_while_an_interactive_decode_is_in_flight() {
+    let env = Env::new();
+    let fig = env.fig("a.fig");
+    let file = fig.to_str().unwrap();
+    let prepared = env.json(&["index", "prepare", file, "--scope", "0:0"]);
+    let job = prepared["job"]["jobId"].as_str().unwrap().to_owned();
+    let workspace = prepared["workspaceId"].clone();
+
+    // Hold a real interactive decode after it takes the process-wide heavy permit.
+    let gate = env.gate("interactive.hold");
+    let mut command = env.command(&["mcp"], None);
+    command.env(
+        "FIGLENS_TEST_HOLD",
+        format!("interactive:{}", gate.display()),
+    );
+    let mut mcp = Mcp::spawn(command);
+    let send_deadline = Instant::now() + Duration::from_secs(5);
+    mcp.send_until(
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "find", "arguments": {"file": file, "query": "first"}}}),
+        send_deadline,
+    )
+    .unwrap_or_else(|error| mcp.fail(error));
+    let reached = gate.with_extension("hold.reached");
+    wait_for("the interactive call to take the heavy permit", || {
+        reached.exists()
+    });
+    // Queue another ordinary call behind it; only jobs status/cancel and protocol pings may
+    // overtake the in-flight interactive call.
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(5);
+    for message in [
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "find", "arguments": {"file": file, "query": "first"}}}),
+        json!({"jsonrpc": "2.0", "id": 20, "method": "tools/call",
+        "params": {"name": "search", "arguments": {"workspaceId": workspace, "query": "first"}}}),
+        json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call",
+        "params": {"name": "jobs", "arguments": {"action": "status", "jobId": job}}}),
+        json!({"jsonrpc": "2.0", "id": 11, "method": "tools/call",
+        "params": {"name": "jobs", "arguments": {"action": "cancel", "jobId": job}}}),
+        json!({"jsonrpc": "2.0", "id": 12, "method": "ping"}),
+    ] {
+        if let Err(error) = mcp.send_until(message, deadline) {
+            mcp.fail(error);
+        }
+    }
+    let mut control = Vec::new();
+    let mut control_ids = Vec::new();
+    while control_ids.len() < 3 {
+        let reply = match mcp.read_until("control replies", deadline) {
+            Ok(reply) => reply,
+            Err(error) => mcp.fail(error),
+        };
+        let Some(id) = reply["id"].as_u64() else {
+            mcp.fail(format!("control reply without numeric id: {reply}"));
+        };
+        if id == 20 {
+            mcp.fail(format!("workspace search overtook the hold: {reply}"));
+        }
+        if !matches!(id, 10..=12) {
+            mcp.fail(format!("unexpected control reply id {id}: {reply}"));
+        }
+        if control_ids.contains(&id) {
+            mcp.fail(format!("duplicate control reply id {id}: {reply}"));
+        }
+        control_ids.push(id);
+        control.push(reply);
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "control waited {elapsed:?}"
+    );
+    let status = control.iter().find(|r| r["id"] == 10).unwrap();
+    assert_eq!(
+        status["result"]["structuredContent"]["jobId"], job,
+        "{status}"
+    );
+    let cancel = control.iter().find(|r| r["id"] == 11).unwrap();
+    assert_eq!(cancel["result"]["isError"], false, "{cancel}");
+
+    std::fs::remove_file(&gate).unwrap();
+    let finish_deadline = Instant::now() + Duration::from_secs(5);
+    let mut interactive = Vec::new();
+    let mut interactive_ids = Vec::new();
+    while interactive_ids.len() < 3 {
+        let reply = match mcp.read_until("interactive replies", finish_deadline) {
+            Ok(reply) => reply,
+            Err(error) => mcp.fail(error),
+        };
+        let Some(id) = reply["id"].as_u64() else {
+            mcp.fail(format!("interactive reply without numeric id: {reply}"));
+        };
+        if !matches!(id, 1 | 2 | 20) {
+            mcp.fail(format!("unexpected interactive reply id {id}: {reply}"));
+        }
+        if interactive_ids.contains(&id) {
+            mcp.fail(format!("duplicate interactive reply id {id}: {reply}"));
+        }
+        if reply["result"]["isError"] != false {
+            mcp.fail(format!("interactive reply {id} failed: {reply}"));
+        }
+        interactive_ids.push(id);
+        interactive.push(reply);
+    }
+    if let Err(error) = mcp.close_stdin_until(finish_deadline) {
+        mcp.fail(error);
+    }
+    let tail = match mcp.read_to_eof_until("MCP output EOF", finish_deadline) {
+        Ok(tail) => tail,
+        Err(error) => mcp.fail(error),
+    };
+    if !tail.is_empty() {
+        mcp.fail(format!("extra replies after expected responses: {tail:?}"));
+    }
+    let status = mcp.wait_exit_within("MCP server exit after stdin EOF", finish_deadline);
+    if !status.success() {
+        mcp.fail(format!("MCP server exited with {status}"));
+    }
+    drop(mcp);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn mcp_panic_after_spawn_reaps_its_worker_and_releases_the_heavy_permit() {
+    let env = Env::new();
+    let fig = env.fig("a.fig");
+    let file = fig.to_str().unwrap();
+    let mut command = env.command(&["mcp"], None);
+    command.env("FIGLENS_TEST_PANIC_AFTER_SPAWN", "1");
+    command.env("FIGLENS_HEAVY_WAIT_MS", "250");
+    let mut mcp = Mcp::spawn(command);
+    let started = mcp.call(
+        "index",
+        json!({"action": "prepare", "file": file, "scope": "0:0"}),
+    );
+    assert_eq!(started["isError"], false, "{started}");
+    let job = started["structuredContent"]["job"]["jobId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wait_for("the panicked build to fail", || {
+        mcp.call("jobs", json!({"action": "status", "jobId": job}))["structuredContent"]["state"]
+            == "failed"
+    });
+    let failed = mcp.call("jobs", json!({"action": "status", "jobId": job}));
+    assert_eq!(
+        failed["structuredContent"]["error"]["message"], "the index worker build panicked",
+        "{failed}"
+    );
+    assert!(!worker_running(&env, &job), "panic left its worker running");
+    wait_for("the heavy permit to be released after panic", || {
+        let found = mcp.call("find", json!({"file": file, "query": "first"}));
+        found["isError"] == false
+    });
+    drop(mcp);
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn mcp_remote_cold_decode_drops_the_warm_tree_before_decoding_and_reloads_local() {
+    let env = Env::new();
+    let fig = env.fig("local.fig");
+    let file = fig.to_str().unwrap();
+    let log = gcloud(&env, "77");
+    let tree_log = env.dir.join("tree-events.log");
+    let mut command = env.command(&["mcp"], None);
+    command.env("FIGLENS_TEST_TREE_LOG", &tree_log);
+    let mut mcp = Mcp::spawn(command);
+    for target in [file, OBJECT, file] {
+        let reply = mcp.call("find", json!({"file": target, "query": "First"}));
+        assert_eq!(reply["isError"], false, "{target}: {reply}");
+    }
+    let events = std::fs::read_to_string(&tree_log).unwrap();
+    assert_eq!(
+        events.lines().collect::<Vec<_>>(),
+        ["warm-tree", "warm-drop", "decode find", "warm-tree"],
+        "{events}"
+    );
+    assert!(calls(&log).contains("storage objects describe"));
+    assert!(calls(&log).contains("storage cp"));
+    drop(mcp);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn mcp_panic_before_spawn_fails_without_claiming_cleanup() {
+    let env = Env::new();
+    let fig = env.fig("a.fig");
+    let file = fig.to_str().unwrap();
+    let mut command = env.command(&["mcp"], None);
+    command.env("FIGLENS_TEST_PANIC_BEFORE_SPAWN", "1");
+    command.env("FIGLENS_HEAVY_WAIT_MS", "250");
+    let mut mcp = Mcp::spawn(command);
+    let started = mcp.call(
+        "index",
+        json!({"action": "prepare", "file": file, "scope": "0:0"}),
+    );
+    assert_eq!(started["isError"], false, "{started}");
+    let job = started["structuredContent"]["job"]["jobId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wait_for("the panicked build to fail", || {
+        mcp.call("jobs", json!({"action": "status", "jobId": job}))["structuredContent"]["state"]
+            == "failed"
+    });
+    let failed = mcp.call("jobs", json!({"action": "status", "jobId": job}));
+    assert_eq!(
+        failed["structuredContent"]["error"]["message"], "the index worker build panicked",
+        "{failed}"
+    );
+    assert!(!worker_running(&env, &job), "panic started a worker");
+    wait_for("the heavy permit to be released after panic", || {
+        let found = mcp.call("find", json!({"file": file, "query": "first"}));
+        found["isError"] == false
+    });
+    drop(mcp);
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn mcp_never_opens_a_source_replaced_out_of_roots_while_taking_the_heavy_slot() {
+    let env = Env::new();
+    let (inside, outside) = (env.dir.join("in"), env.dir.join("out"));
+    std::fs::create_dir(&inside).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    let (inside, outside) = (
+        std::fs::canonicalize(inside).unwrap(),
+        std::fs::canonicalize(outside).unwrap(),
+    );
+    let fig = inside.join("design.fig");
+    std::fs::copy("examples/first-success/design.fig", &fig).unwrap();
+    let secret = outside.join("secret.fig");
+    std::fs::copy("examples/first-success/design.fig", &secret).unwrap();
+    let tree_log = env.dir.join("tree-events.log");
+    let gate = env.gate("interactive.hold");
+    let mut command = env.command(&["mcp", "--root", inside.to_str().unwrap()], None);
+    command.env(
+        "FIGLENS_TEST_HOLD",
+        format!("interactive:{}", gate.display()),
+    );
+    command.env("FIGLENS_TEST_TREE_LOG", &tree_log);
+    let mut mcp = Mcp::spawn(command);
+    mcp.next += 1;
+    let id = mcp.next;
+    mcp.send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+        "params": {"name": "find", "arguments": {"file": fig, "query": "First"}}}));
+    let reached = gate.with_extension("hold.reached");
+    wait_for("the interactive call to take the heavy permit", || {
+        reached.exists()
+    });
+    // The permit is already held but the source has not been opened yet: replace it with a
+    // link out of the server's roots.
+    std::fs::remove_file(&fig).unwrap();
+    std::os::unix::fs::symlink(&secret, &fig).unwrap();
+    std::fs::remove_file(&gate).unwrap();
+    let reply = mcp.reply_within(id, Instant::now() + Duration::from_secs(5));
+    assert_eq!(
+        reply["result"]["_meta"]["figlens"]["code"], "permission_denied",
+        "{reply}"
+    );
+    let events = std::fs::read_to_string(&tree_log).unwrap_or_default();
+    assert!(
+        !events.contains("warm-tree"),
+        "decoded a source that left the roots before checking it: {events}"
+    );
+    drop(mcp);
+}
+
+#[cfg(debug_assertions)]
+fn revised_fixture_bytes() -> Vec<u8> {
+    let mut source =
+        zip::ZipArchive::new(std::fs::File::open("examples/first-success/design.fig").unwrap())
+            .unwrap();
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for i in 0..source.len() {
+        out.raw_copy_file(source.by_index_raw(i).unwrap()).unwrap();
+    }
+    let options =
+        zip::write::SimpleFileOptions::default().last_modified_time(zip::DateTime::default());
+    out.start_file("revision.txt", options).unwrap();
+    out.write_all(b"2").unwrap();
+    out.finish().unwrap().into_inner()
+}
+
+#[cfg(debug_assertions)]
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn mcp_waited_decode_uses_the_stamp_of_the_source_it_opens() {
+    let env = Env::new();
+    let root = env.dir.join("root");
+    std::fs::create_dir(&root).unwrap();
+    let root = std::fs::canonicalize(&root).unwrap();
+    let fig = root.join("design.fig");
+    std::fs::copy("examples/first-success/design.fig", &fig).unwrap();
+    let out = root.join("out.zip");
+    let gate = env.gate("interactive.hold");
+    let mut command = env.command(&["mcp", "--root", root.to_str().unwrap()], None);
+    command.env(
+        "FIGLENS_TEST_HOLD",
+        format!("interactive:{}", gate.display()),
+    );
+    let mut mcp = Mcp::spawn(command);
+    mcp.next += 1;
+    let id = mcp.next;
+    mcp.send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+        "params": {"name": "bundle",
+        "arguments": {"file": fig, "node": "0:1", "out": out, "hashSource": true}}}));
+    let reached = gate.with_extension("hold.reached");
+    wait_for("the bundle to take the heavy permit", || reached.exists());
+    // The source is saved again after the permit was taken but before it is opened.
+    let revised = revised_fixture_bytes();
+    std::fs::write(&fig, &revised).unwrap();
+    std::fs::remove_file(&gate).unwrap();
+    let reply = mcp.reply_within(id, Instant::now() + Duration::from_secs(5));
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+    let manifest: Value =
+        serde_json::from_reader(archive.by_name("manifest.json").unwrap()).unwrap();
+    assert_eq!(
+        manifest["source"]["sha256"],
+        sha256_hex(&revised),
+        "{manifest}"
+    );
+    drop(mcp);
 }
 
 #[test]
@@ -2085,52 +3500,913 @@ fn ctrl_c_cancels_the_cli_owned_build_and_waits_for_its_worker() {
 }
 
 #[cfg(unix)]
-#[test]
-fn mcp_answers_ping_while_control_waits_and_drops_a_queued_call_the_client_cancelled() {
-    let env = Env::new();
+const OWNER_NORMAL_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(unix)]
+const OWNER_JOB_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(unix)]
+const OWNER_DROP_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(unix)]
+const OWNER_DROP_GRACE: Duration = Duration::from_millis(500);
+
+#[cfg(unix)]
+#[derive(Clone)]
+struct PausedJob {
+    id: String,
+    owner: String,
+    attempt: i64,
+}
+
+#[cfg(unix)]
+type PausedJobRow = (String, i64, String, Option<String>);
+
+/// Runs `index prepare` without an unbounded CLI wait; the pipe output is read only after the
+/// child has exited, so the wait itself is bounded by the absolute deadline.
+#[cfg(unix)]
+fn paused_owner_prepare(env: &Env, file: &str, deadline: Instant) -> Result<Value, String> {
+    use std::io::Read as _;
+    let mut command = env.command(&["index", "prepare", file, "--scope", "0:0"], None);
+    command
+        .env_remove("FIGLENS_TEST_ORPHAN")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("cannot start index prepare: {error}"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "index prepare stdout was not piped".to_owned())?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "index prepare stderr was not piped".to_owned())?;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut out = Vec::new();
+                let mut err = Vec::new();
+                stdout
+                    .read_to_end(&mut out)
+                    .map_err(|error| format!("cannot read index prepare stdout: {error}"))?;
+                stderr
+                    .read_to_end(&mut err)
+                    .map_err(|error| format!("cannot read index prepare stderr: {error}"))?;
+                if !status.success() {
+                    return Err(format!(
+                        "index prepare exited with {status}: {}",
+                        String::from_utf8_lossy(&err)
+                    ));
+                }
+                return serde_json::from_slice(&out)
+                    .map_err(|error| format!("index prepare output was not JSON: {error}"));
+            }
+            Ok(None) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    let _ = child.kill();
+                    let kill_deadline = Instant::now() + Duration::from_secs(1);
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(_)) => break,
+                            Ok(None) => {
+                                let remaining =
+                                    kill_deadline.saturating_duration_since(Instant::now());
+                                if remaining.is_zero() {
+                                    break;
+                                }
+                                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    return Err("timed out waiting for index prepare".to_owned());
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+            Err(error) => return Err(format!("cannot wait for index prepare: {error}")),
+        }
+    }
+}
+
+/// The workspace's own database is the only place this path reads job identity from. The query
+/// is bounded by an absolute deadline and a short SQLite busy timeout; no process table is used.
+#[cfg(unix)]
+fn paused_job_until(db: &Path, stage: &str, deadline: Instant) -> Result<PausedJob, String> {
+    use rusqlite::OptionalExtension as _;
+    let conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| format!("cannot open {}: {error}", db.display()))?;
+    conn.busy_timeout(Duration::from_millis(100))
+        .map_err(|error| format!("cannot set busy timeout on {}: {error}", db.display()))?;
+    loop {
+        let row: Result<Option<PausedJobRow>, rusqlite::Error> = conn
+            .query_row(
+                "SELECT job_id, attempt, owner, stage FROM jobs
+                 WHERE state IN ('queued', 'running') ORDER BY seq, rowid LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional();
+        match row {
+            Ok(Some((id, attempt, owner, Some(at)))) if at == stage => {
+                return Ok(PausedJob { id, owner, attempt });
+            }
+            Ok(_) => {}
+            Err(error) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(format!("timed out waiting for job stage {stage}: {error}"));
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                continue;
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("timed out waiting for job stage {stage}"));
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+}
+
+#[cfg(unix)]
+fn paused_job_state_until(db: &Path, job: &str, deadline: Instant) -> Result<String, String> {
+    let conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| format!("cannot open {}: {error}", db.display()))?;
+    conn.busy_timeout(Duration::from_millis(100))
+        .map_err(|error| format!("cannot set busy timeout on {}: {error}", db.display()))?;
+    loop {
+        match conn.query_row("SELECT state FROM jobs WHERE job_id = ?1", [job], |row| {
+            row.get::<_, String>(0)
+        }) {
+            Ok(state) => return Ok(state),
+            Err(error) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(format!("timed out reading job state for {job}: {error}"));
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+        }
+    }
+}
+
+/// Confirms `pid` is an unreaped group leader leading its own group. Only such a group may be
+/// cleaned; the group id is the guarded child's own id, never a worker pid discovered elsewhere.
+#[cfg(unix)]
+fn test_own_group(pid: u32) -> Option<u32> {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return None;
+    }
+    let pgid = unsafe { libc::getpgid(pid as libc::pid_t) };
+    (pgid == pid as libc::pid_t).then_some(pid)
+}
+
+/// Null-signal probe only: true while the process group has any member, including a zombie.
+#[cfg(unix)]
+fn test_group_has_processes(pgid: u32) -> bool {
+    if pgid <= 1 || pgid > i32::MAX as u32 {
+        return false;
+    }
+    let result = unsafe { libc::kill(-(pgid as libc::pid_t), 0) };
+    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Null-signal probe only: true while `pid` exists, including a zombie.
+#[cfg(unix)]
+fn test_pid_exists(pid: u32) -> bool {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return false;
+    }
+    let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Checks a lock file without treating its release as process-exit proof.
+#[cfg(unix)]
+fn test_lock_unheld(path: &Path) -> bool {
+    match std::fs::File::open(path) {
+        Ok(file) => {
+            let unheld = file.try_lock_shared().is_ok();
+            if unheld {
+                let _ = file.unlock();
+            }
+            unheld
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+/// Owns the paused `index rebuild` child, its gate and its independent process group. It is
+/// created immediately after spawn and before any stop, query or assertion that can fail.
+/// STOP/CONT go only to its own unreaped child; failure cleanup kills its own group only after
+/// confirming that unreaped child is its leader, and never sends a signal after reaping.
+#[cfg(unix)]
+struct StoppedOwnerGuard {
+    owner: Child,
+    pid: u32,
+    own_group: Option<u32>,
+    gate: PathBuf,
+    reached: PathBuf,
+    stopped: bool,
+    status: Option<ExitStatus>,
+    shared_status: std::sync::Arc<std::sync::Mutex<Option<ExitStatus>>>,
+    finished: bool,
+}
+
+#[cfg(unix)]
+impl StoppedOwnerGuard {
+    fn new(
+        owner: Child,
+        gate: PathBuf,
+        shared_status: std::sync::Arc<std::sync::Mutex<Option<ExitStatus>>>,
+    ) -> Self {
+        let pid = owner.id();
+        let reached = PathBuf::from(format!("{}.reached", gate.display()));
+        Self {
+            owner,
+            pid,
+            own_group: test_own_group(pid),
+            gate,
+            reached,
+            stopped: false,
+            status: None,
+            shared_status,
+            finished: false,
+        }
+    }
+
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    fn own_group(&self) -> Option<u32> {
+        self.own_group
+    }
+
+    fn set_status(&mut self, status: ExitStatus) {
+        self.status = Some(status);
+        if let Ok(mut shared) = self.shared_status.lock() {
+            *shared = Some(status);
+        }
+    }
+
+    fn signal_child(&self, signal: libc::c_int) -> bool {
+        if self.status.is_some() || self.pid <= 1 || self.pid > i32::MAX as u32 {
+            return false;
+        }
+        unsafe { libc::kill(self.pid as libc::pid_t, signal) == 0 }
+    }
+
+    fn stop(&mut self) -> Result<(), String> {
+        if self.status.is_some() {
+            return Err(format!("owner pid {} exited before pausing", self.pid));
+        }
+        if !self.signal_child(libc::SIGSTOP) {
+            if let Ok(Some(status)) = self.owner.try_wait() {
+                self.set_status(status);
+                return Err(format!(
+                    "owner pid {} exited before pausing: {status}",
+                    self.pid
+                ));
+            }
+            return Err(format!("could not pause owner pid {}", self.pid));
+        }
+        self.stopped = true;
+        Ok(())
+    }
+
+    fn resume(&mut self) -> Result<(), String> {
+        if !self.stopped {
+            return Ok(());
+        }
+        if self.status.is_some() {
+            self.stopped = false;
+            return Ok(());
+        }
+        if self.signal_child(libc::SIGCONT) {
+            self.stopped = false;
+            return Ok(());
+        }
+        match self.owner.try_wait() {
+            Ok(Some(status)) => {
+                self.set_status(status);
+                self.stopped = false;
+                Ok(())
+            }
+            _ => Err(format!("could not resume owner pid {}", self.pid)),
+        }
+    }
+
+    fn clear_gate(&mut self) -> Result<(), String> {
+        for path in [&self.gate, &self.reached] {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(format!(
+                        "could not remove owner hold {}: {error}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn poll_owner_exit_until(&mut self, deadline: Instant) -> Result<ExitStatus, String> {
+        loop {
+            if let Some(status) = self.status {
+                return Ok(status);
+            }
+            match self.owner.try_wait() {
+                Ok(Some(status)) => {
+                    self.set_status(status);
+                    return Ok(status);
+                }
+                Ok(None) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(format!(
+                            "timed out waiting for owner pid {} to exit",
+                            self.pid
+                        ));
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "could not wait for owner pid {}: {error}",
+                        self.pid
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Null-signal group probe after the owner has been reaped: waits for the container's init
+    /// reaper to clear any remaining group members, without sending a real signal.
+    fn wait_group_empty_until(&self, deadline: Instant) -> Result<(), String> {
+        let Some(pgid) = self.own_group else {
+            return Ok(());
+        };
+        loop {
+            if !test_group_has_processes(pgid) {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "process group {pgid} still has descendants or zombies"
+                ));
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
+    }
+
+    fn finish_normal(&mut self, deadline: Instant) -> Result<(), String> {
+        if self.finished {
+            return Ok(());
+        }
+        self.resume()?;
+        self.clear_gate()?;
+        self.poll_owner_exit_until(deadline)?;
+        self.wait_group_empty_until(deadline)?;
+        self.finished = true;
+        Ok(())
+    }
+
+    /// Failure path: resume and release the gate, wait briefly for a normal exit, then clean
+    /// only this unreaped child's confirmed independent group if needed. All waits share one
+    /// deadline; no signal is sent once `status` records a reap.
+    fn cleanup_after_failure(&mut self) {
+        if self.finished {
+            return;
+        }
+        let deadline = Instant::now() + OWNER_DROP_CLEANUP_TIMEOUT;
+        if self.status.is_some() {
+            let _ = self.wait_group_empty_until(deadline);
+            self.finished = true;
+            return;
+        }
+        if self.stopped {
+            let _ = self.signal_child(libc::SIGCONT);
+            self.stopped = false;
+        }
+        let _ = self.clear_gate();
+
+        let grace = (Instant::now() + OWNER_DROP_GRACE).min(deadline);
+        loop {
+            if self.status.is_none() {
+                match self.owner.try_wait() {
+                    Ok(Some(status)) => self.set_status(status),
+                    Ok(None) => {}
+                    Err(_) => {}
+                }
+            }
+            if self.status.is_some() {
+                break;
+            }
+            let remaining = grace.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
+
+        if self.status.is_none() {
+            if let Some(pgid) = test_own_group(self.pid) {
+                self.own_group = Some(pgid);
+                let _ = unsafe { libc::kill(-(pgid as libc::pid_t), libc::SIGKILL) };
+            } else {
+                let _ = self.owner.kill();
+            }
+            loop {
+                if self.status.is_none() {
+                    match self.owner.try_wait() {
+                        Ok(Some(status)) => self.set_status(status),
+                        Ok(None) => {}
+                        Err(_) => {}
+                    }
+                }
+                if self.status.is_some() {
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+        }
+        if self.status.is_some() {
+            let _ = self.wait_group_empty_until(deadline);
+        }
+        self.finished = true;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StoppedOwnerGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.cleanup_after_failure();
+        }
+    }
+}
+
+#[cfg(unix)]
+struct PausedOwnerObservation {
+    owner: u32,
+    pgid: u32,
+    job: String,
+    attempt: i64,
+    owner_token: String,
+    workspace: PathBuf,
+    db: PathBuf,
+    gate: PathBuf,
+    reached: PathBuf,
+    mcp: u32,
+    fake_tools_marker: Option<PathBuf>,
+    reaped: std::sync::Arc<std::sync::Mutex<Option<ExitStatus>>>,
+}
+
+#[cfg(unix)]
+fn paused_claim_lock_path(observed: &PausedOwnerObservation) -> PathBuf {
+    observed
+        .workspace
+        .join("claims")
+        .join(format!("{}.{}.lock", observed.job, observed.attempt))
+}
+
+#[cfg(unix)]
+fn paused_claim_worker_path(observed: &PausedOwnerObservation) -> PathBuf {
+    observed
+        .workspace
+        .join("claims")
+        .join(format!("{}.{}.worker", observed.job, observed.attempt))
+}
+
+/// Checks cleanup while the test directory still exists. Exit is proven first by the recorded
+/// reap and an empty own process group (which also catches zombies); lock files are inspected
+/// only afterwards as auxiliary residue, never as proof that a process exited.
+#[cfg(unix)]
+fn assert_paused_owner_cleaned(observed: &PausedOwnerObservation) {
+    match observed.reaped.lock() {
+        Ok(status) => assert!(
+            status.is_some(),
+            "owner pid {} was not reaped before cleanup returned",
+            observed.owner
+        ),
+        Err(_) => panic!("owner status lock was poisoned"),
+    }
+    assert!(
+        !test_group_has_processes(observed.pgid),
+        "owner process group {} still has descendants or zombies",
+        observed.pgid
+    );
+    assert!(
+        !observed.gate.exists(),
+        "owner hold {} remained",
+        observed.gate.display()
+    );
+    assert!(
+        !observed.reached.exists(),
+        "owner hold marker {} remained",
+        observed.reached.display()
+    );
+    if let Some(marker) = &observed.fake_tools_marker {
+        assert!(
+            !marker.exists(),
+            "external ps/kill was invoked (marker {} exists)",
+            marker.display()
+        );
+    }
+    assert!(
+        !test_pid_exists(observed.mcp),
+        "MCP pid {} remained after cleanup",
+        observed.mcp
+    );
+    for path in [
+        paused_claim_lock_path(observed),
+        paused_claim_worker_path(observed),
+        observed
+            .workspace
+            .join("owners")
+            .join(format!("{}.lock", observed.owner_token)),
+    ] {
+        assert!(
+            test_lock_unheld(&path),
+            "lock file {} is still held",
+            path.display()
+        );
+    }
+}
+
+/// Runs the paused-owner MCP control transcript. The guard exists before any pause or failure
+/// point; a panic at any later assertion unwinds the MCP session first and then this guard.
+/// The Env lives in the caller so residue checks run before its test directory is destroyed.
+#[cfg(unix)]
+fn paused_owner_control_case(
+    env: &Env,
+    io_timeout: Duration,
+    start_mcp: impl FnOnce(&Env) -> Mcp,
+    on_ready: impl FnOnce(&PausedOwnerObservation),
+    observed: &mut Option<PausedOwnerObservation>,
+) {
+    let fake_tools_marker = std::env::var_os("FIGLENS_TEST_FAKE_TOOL_MARKER").map(PathBuf::from);
     let fig = env.fig("a.fig");
     let file = fig.to_str().unwrap();
-    env.json(&["index", "prepare", file, "--scope", "0:0"]);
+    let prepared = paused_owner_prepare(env, file, Instant::now() + OWNER_JOB_TIMEOUT)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let workspace = PathBuf::from(
+        prepared["paths"]["workspace"]
+            .as_str()
+            .unwrap_or_else(|| panic!("prepare report has no workspace path: {prepared}")),
+    );
+    let db = PathBuf::from(
+        prepared["paths"]["database"]
+            .as_str()
+            .unwrap_or_else(|| panic!("prepare report has no database path: {prepared}")),
+    );
     let gate = env.gate("parse.hold");
-    let mut owner = env.spawn(
+    let mut owner_command = env.command(
         &["index", "rebuild", "--file", file],
         Some(("parse", &gate)),
     );
-    let job = active_job(&env, &fig, "parse");
+    owner_command
+        .env_remove("FIGLENS_TEST_ORPHAN")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    std::os::unix::process::CommandExt::process_group(&mut owner_command, 0);
+    let owner = owner_command
+        .spawn()
+        .unwrap_or_else(|error| panic!("cannot start owner: {error}"));
+    let reaped = std::sync::Arc::new(std::sync::Mutex::new(None));
+    // Created immediately after spawn, before any DB query, pause or transcript assertion.
+    let mut guard = StoppedOwnerGuard::new(owner, gate.clone(), std::sync::Arc::clone(&reaped));
+    let job = paused_job_until(&db, "parse", Instant::now() + OWNER_JOB_TIMEOUT)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let pgid = guard
+        .own_group()
+        .filter(|pgid| *pgid == guard.pid())
+        .unwrap_or_else(|| {
+            panic!(
+                "owner pid {} is not the leader of its own process group",
+                guard.pid()
+            )
+        });
     // A stopped owner cannot act on a cancel, so `jobs cancel` waits its whole CANCEL_WAIT.
-    let pid = owner.id().to_string();
-    assert!(
-        Command::new("kill")
-            .args(["-STOP", &pid])
-            .status()
-            .unwrap()
-            .success()
-    );
-    let mut mcp = Mcp::start(&env, &[]);
+    guard.stop().unwrap_or_else(|error| panic!("{error}"));
+    let mut mcp = start_mcp(env);
+    let mcp_pid = mcp.child.id();
+    *observed = Some(PausedOwnerObservation {
+        owner: guard.pid(),
+        pgid,
+        job: job.id.clone(),
+        attempt: job.attempt,
+        owner_token: job.owner.clone(),
+        workspace: workspace.clone(),
+        db: db.clone(),
+        gate: gate.clone(),
+        reached: PathBuf::from(format!("{}.reached", gate.display())),
+        mcp: mcp_pid,
+        fake_tools_marker,
+        reaped: std::sync::Arc::clone(&reaped),
+    });
+    on_ready(observed.as_ref().expect("observation was just set"));
     let call = |id: u64, arguments: Value| {
         json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
             "params": {"name": "jobs", "arguments": arguments}})
     };
-    mcp.send(call(1, json!({"action": "cancel", "jobId": job})));
-    mcp.send(call(2, json!({"action": "status", "jobId": job})));
-    mcp.send(
+    let deadline = Instant::now() + io_timeout;
+    for message in [
+        call(1, json!({"action": "cancel", "jobId": job.id})),
+        call(2, json!({"action": "status", "jobId": job.id})),
         json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 2}}),
-    );
-    mcp.send(json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}));
-    mcp.send(call(4, json!({"action": "status", "jobId": job})));
-    let ids: Vec<Value> = (0..3).map(|_| mcp.read()["id"].clone()).collect();
+        json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}),
+        call(4, json!({"action": "status", "jobId": job.id})),
+    ] {
+        mcp.send_until(message, deadline)
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+    let replies: Vec<Value> = (0..3)
+        .map(|_| {
+            mcp.read_until("control replies", deadline)
+                .unwrap_or_else(|error| panic!("{error}"))
+        })
+        .collect();
+    let ids: Vec<Value> = replies.iter().map(|reply| reply["id"].clone()).collect();
     assert_eq!(ids, [json!(3), json!(1), json!(4)]);
-    assert!(
-        Command::new("kill")
-            .args(["-CONT", &pid])
-            .status()
-            .unwrap()
-            .success()
-    );
-    std::fs::remove_file(&gate).unwrap();
-    owner.wait().unwrap();
+    mcp.close_stdin_until(deadline)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let tail = mcp
+        .read_to_eof_until("MCP output EOF", deadline)
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert!(tail.is_empty(), "extra replies: {tail:?}");
+    let status = mcp
+        .poll_exit_until(deadline)
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert!(status.success(), "MCP server exited with {status}");
+    guard
+        .finish_normal(Instant::now() + OWNER_NORMAL_CLEANUP_TIMEOUT)
+        .unwrap_or_else(|error| panic!("{error}"));
 }
 
+#[cfg(unix)]
+#[test]
+fn mcp_answers_ping_while_control_waits_and_drops_a_queued_call_the_client_cancelled() {
+    let env = Env::new();
+    let mut observed = None;
+    paused_owner_control_case(
+        &env,
+        MCP_IO_TIMEOUT,
+        |env| Mcp::start(env, &[]),
+        |_| {},
+        &mut observed,
+    );
+    let observed = observed.expect("the normal path must observe the owner and MCP");
+    assert!(observed.owner > 1 && observed.pgid == observed.owner);
+    assert!(!observed.job.is_empty() && observed.attempt >= 0);
+    assert!(!observed.owner_token.is_empty());
+    assert_paused_owner_cleaned(&observed);
+    let state = paused_job_state_until(
+        &observed.db,
+        &observed.job,
+        Instant::now() + Duration::from_secs(2),
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    assert!(
+        matches!(state.as_str(), "succeeded" | "cancelled" | "failed"),
+        "normal cleanup left job state {state}"
+    );
+    assert!(
+        !paused_claim_lock_path(&observed).exists()
+            && !paused_claim_worker_path(&observed).exists(),
+        "normal cleanup left claim files"
+    );
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "<non-string panic>".to_owned()
+    }
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn paused_owner_guard_cleans_up_after_a_late_mcp_reply_panics_the_test() {
+    let env = Env::new();
+    let script = r#"printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{}}' '{"jsonrpc":"2.0","id":1,"result":{"isError":false}}' '{"jsonrpc":"2.0","id":4,"result":{"isError":false}}'; cat >/dev/null; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"isError":false}}'"#;
+    let mut observed = None;
+    let started = Instant::now();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        paused_owner_control_case(
+            &env,
+            Duration::from_secs(1),
+            |_| Mcp::from_child(scripted_child(script)),
+            |_| {},
+            &mut observed,
+        );
+    }));
+    let elapsed = started.elapsed();
+    let payload = outcome.expect_err("the late id-2 reply must make the test panic");
+    let message = panic_text(payload);
+    assert!(
+        message.contains("extra replies") && message.contains("Number(2)"),
+        "unexpected panic: {message}"
+    );
+    let observed = observed.expect("scenario recorded the owner, job and MCP before the fault");
+    assert_paused_owner_cleaned(&observed);
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "late-reply fault cleanup took {elapsed:?}"
+    );
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn paused_owner_guard_cleans_up_when_mcp_refuses_to_exit_after_closing_stdout() {
+    let env = Env::new();
+    let script = r#"printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{}}' '{"jsonrpc":"2.0","id":1,"result":{"isError":false}}' '{"jsonrpc":"2.0","id":4,"result":{"isError":false}}'; cat >/dev/null; exec 1>&-; exec sleep 30"#;
+    let mut observed = None;
+    let started = Instant::now();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        paused_owner_control_case(
+            &env,
+            Duration::from_secs(1),
+            |_| Mcp::from_child(scripted_child(script)),
+            |_| {},
+            &mut observed,
+        );
+    }));
+    let elapsed = started.elapsed();
+    let payload = outcome.expect_err("the MCP exit timeout must make the test panic");
+    let message = panic_text(payload);
+    assert!(
+        message.contains("timed out waiting for MCP server exit"),
+        "unexpected panic: {message}"
+    );
+    let observed = observed.expect("scenario recorded the owner, job and MCP before the fault");
+    assert_paused_owner_cleaned(&observed);
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "refuse-exit fault cleanup took {elapsed:?}"
+    );
+}
+
+/// A process in another process group whose command line has the same `__index-worker` word and
+/// the exact job id must never be selected by the guard's cleanup.
+#[cfg(all(unix, debug_assertions))]
+struct PausedOwnerSentinel {
+    child: Child,
+    pgid: Option<u32>,
+    status: Option<ExitStatus>,
+}
+
+#[cfg(all(unix, debug_assertions))]
+impl PausedOwnerSentinel {
+    fn new(child: Child) -> Self {
+        let pid = child.id();
+        Self {
+            child,
+            pgid: test_own_group(pid),
+            status: None,
+        }
+    }
+
+    fn alive(&mut self) -> bool {
+        if self.status.is_some() {
+            return false;
+        }
+        match self.child.try_wait() {
+            Ok(Some(status)) => {
+                self.status = Some(status);
+                false
+            }
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+
+    fn stop_and_reap(&mut self) {
+        if self.status.is_some() {
+            return;
+        }
+        if let Some(pgid) = self.pgid {
+            let _ = unsafe { libc::kill(-(pgid as libc::pid_t), libc::SIGKILL) };
+        } else {
+            let _ = self.child.kill();
+        }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            if self.status.is_none() {
+                match self.child.try_wait() {
+                    Ok(Some(status)) => self.status = Some(status),
+                    Ok(None) => {}
+                    Err(_) => {}
+                }
+            }
+            if self.status.is_some() {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let _ = self.child.kill();
+                break;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
+    }
+}
+
+#[cfg(all(unix, debug_assertions))]
+impl Drop for PausedOwnerSentinel {
+    fn drop(&mut self) {
+        self.stop_and_reap();
+    }
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn paused_owner_guard_panic_cleanup_leaves_a_different_group_sentinel_and_uses_no_external_tools() {
+    let env = Env::new();
+    let mut observed = None;
+    let mut sentinel: Option<PausedOwnerSentinel> = None;
+    let started = Instant::now();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        paused_owner_control_case(
+            &env,
+            Duration::from_secs(1),
+            |_| Mcp::from_child(scripted_child("exit 0")),
+            |observation| {
+                let workspace = observation.workspace.to_str().unwrap();
+                let mut command = Command::new("sh");
+                command
+                    .args([
+                        "-c",
+                        "read line",
+                        "__index-worker",
+                        workspace,
+                        observation.job.as_str(),
+                    ])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                std::os::unix::process::CommandExt::process_group(&mut command, 0);
+                let child = command
+                    .spawn()
+                    .unwrap_or_else(|error| panic!("cannot start sentinel: {error}"));
+                sentinel = Some(PausedOwnerSentinel::new(child));
+                panic!("injected panic while the owner is paused");
+            },
+            &mut observed,
+        );
+    }));
+    let elapsed = started.elapsed();
+    let payload = outcome.expect_err("the injected panic must unwind the scenario");
+    let message = panic_text(payload);
+    assert!(
+        message.contains("injected panic while the owner is paused"),
+        "unexpected panic: {message}"
+    );
+    let observed = observed.expect("scenario recorded the owner, job and MCP before the panic");
+    assert_paused_owner_cleaned(&observed);
+
+    let mut sentinel = sentinel.expect("the hook created the sentinel");
+    assert!(
+        sentinel.alive(),
+        "the same-word, same-job sentinel in another group was killed"
+    );
+    assert_eq!(
+        sentinel.pgid,
+        Some(sentinel.child.id()),
+        "the sentinel was not in its own process group"
+    );
+    let sentinel_pgid = sentinel.pgid.unwrap();
+    let sentinel_pid = sentinel.child.id();
+    assert_ne!(sentinel_pgid, observed.pgid);
+    drop(sentinel);
+    assert!(
+        !test_group_has_processes(sentinel_pgid),
+        "sentinel group {sentinel_pgid} remained after test cleanup"
+    );
+    assert!(
+        !test_pid_exists(sentinel_pid),
+        "sentinel pid {sentinel_pid} remained after test cleanup"
+    );
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "direct-panic cleanup took {elapsed:?}"
+    );
+}
 #[test]
 fn a_search_past_the_query_envelope_is_a_work_limit_with_narrower_searches_not_a_bad_index() {
     let env = Env::new();
@@ -2281,8 +4557,16 @@ fn every_index_jobs_and_workspace_search_reply_matches_its_declared_output_schem
     let dir = project.to_str().unwrap();
     let other = env.fig("b.fig");
     let mut mcp = Mcp::start(&env, &[]);
-    mcp.send(json!({"jsonrpc": "2.0", "id": 0, "method": "tools/list"}));
-    let tools = mcp.read()["result"]["tools"].clone();
+    let deadline = Instant::now() + MCP_IO_TIMEOUT;
+    mcp.send_until(
+        json!({"jsonrpc": "2.0", "id": 0, "method": "tools/list"}),
+        deadline,
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    let tools = mcp
+        .wait_reply_until(0, deadline)
+        .unwrap_or_else(|error| panic!("{error}"))["result"]["tools"]
+        .clone();
     let schema = |name: &str| {
         tools
             .as_array()
@@ -2467,20 +4751,23 @@ fn a_queued_and_a_cancelled_before_start_job_match_the_jobs_output_schema() {
     let fig = env.fig("a.fig");
     let file = fig.to_str().unwrap();
     let gate = env.gate("parse.hold");
-    let mut child = env
+    let child = env
         .command(&["mcp"], Some(("parse", &gate)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let lines = BufReader::new(child.stdout.take().unwrap());
-    let mut mcp = Mcp {
-        child,
-        lines,
-        next: 0,
-    };
-    mcp.send(json!({"jsonrpc": "2.0", "id": 0, "method": "tools/list"}));
-    let tools = mcp.read()["result"]["tools"].clone();
+    let mut mcp = Mcp::from_child(child);
+    let deadline = Instant::now() + MCP_IO_TIMEOUT;
+    mcp.send_until(
+        json!({"jsonrpc": "2.0", "id": 0, "method": "tools/list"}),
+        deadline,
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    let tools = mcp
+        .wait_reply_until(0, deadline)
+        .unwrap_or_else(|error| panic!("{error}"))["result"]["tools"]
+        .clone();
     let schema = tools
         .as_array()
         .unwrap()
@@ -4838,12 +7125,10 @@ fn a_subscribe_reply_describes_its_source_as_authorized_though_it_is_relocated_m
         file,
     ]);
     std::fs::remove_file(&gate).unwrap();
-    let reply = loop {
-        let reply = mcp.read();
-        if reply["id"] == 1 {
-            break reply["result"]["structuredContent"].clone();
-        }
-    };
+    let reply = mcp
+        .wait_reply_until(1, Instant::now() + MCP_IO_TIMEOUT)
+        .unwrap_or_else(|error| panic!("{error}"))["result"]["structuredContent"]
+        .clone();
     assert_eq!(
         (
             relocate.status.success(),
@@ -5315,12 +7600,10 @@ fn a_changes_read_relocated_out_of_its_root_meanwhile_reads_the_registry_it_auth
         .unwrap();
     let after = env.json(&["changes", "--file", &moved])["revisions"].clone();
     std::fs::remove_file(&gate).unwrap();
-    let reply = loop {
-        let reply = mcp.read();
-        if reply["id"] == 1 {
-            break reply["result"]["structuredContent"].clone();
-        }
-    };
+    let reply = mcp
+        .wait_reply_until(1, Instant::now() + MCP_IO_TIMEOUT)
+        .unwrap_or_else(|error| panic!("{error}"))["result"]["structuredContent"]
+        .clone();
     // The build recorded after the move is never served to a caller that cannot see it.
     assert_eq!(
         (
@@ -5361,12 +7644,10 @@ fn a_clear_cache_keeps_what_a_source_moved_out_of_its_root_meanwhile_owns() {
     std::fs::rename(&file, &moved).unwrap();
     env.json(&["index", "relocate", &source, &moved, "--file", &file]);
     std::fs::remove_file(&gate).unwrap();
-    let reply = loop {
-        let reply = mcp.read();
-        if reply["id"] == 1 {
-            break reply["result"]["structuredContent"].clone();
-        }
-    };
+    let reply = mcp
+        .wait_reply_until(1, Instant::now() + MCP_IO_TIMEOUT)
+        .unwrap_or_else(|error| panic!("{error}"))["result"]["structuredContent"]
+        .clone();
     assert_eq!(
         (
             kept > 0,

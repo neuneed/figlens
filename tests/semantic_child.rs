@@ -15,7 +15,11 @@ use figlens::semantic::{
 use resvg::tiny_skia::Pixmap;
 use serde_json::json;
 use sha2::{Digest, Sha256};
+#[cfg(debug_assertions)]
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(debug_assertions)]
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -75,6 +79,18 @@ fn bag(t: &str, mode: &str) -> Vec<f32> {
     v
 }
 
+/// Test-side simulation of the model worker's post-publication, pre-exit window: the job and
+/// its layer are already committed when this sleeps, while the parent still holds the heavy
+/// permit until the process exits.
+fn delay_worker_exit() {
+    if let Some(ms) = std::env::var("SEMANTIC_WORKER_EXIT_DELAY_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+}
+
 /// `__model-worker <dir> <jobId>`, as a configured profile's runtime runs an embed job: the
 /// library worker with the fake embedder. `SEMANTIC_EMBED_LOG` gets one line per model load and
 /// per batch; `SEMANTIC_CHILD_PIDS` gets this process's pid.
@@ -104,6 +120,7 @@ fn model_worker(dir: &str, job: &str) -> bool {
         });
         Ok((hello(), embed))
     });
+    delay_worker_exit();
     println!("{report}");
     !report["error"].is_object()
 }
@@ -137,6 +154,7 @@ fn visual_worker(dir: &str, job: &str) -> bool {
         });
         Ok((image_hello(), embed))
     });
+    delay_worker_exit();
     println!("{report}");
     !report["error"].is_object()
 }
@@ -1262,9 +1280,908 @@ fn figlens(args: &[&str]) -> std::process::Command {
     cmd
 }
 
+#[cfg(debug_assertions)]
+const MCP_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(debug_assertions)]
+const MCP_DROP_CLOSE_GRACE: Duration = Duration::from_millis(300);
+#[cfg(debug_assertions)]
+const MCP_DROP_KILL_WAIT: Duration = Duration::from_secs(1);
+#[cfg(debug_assertions)]
+const GATE_BUSY_TEXT: &str = "figlens is busy with a background index job or earlier call; this call did not start; retry after jobs status reports it finished";
+
+/// The exact `find` refusal produced when the process-wide heavy gate times out, never another
+/// `workspace_busy` or unrelated tool error.
+#[cfg(debug_assertions)]
+fn is_gate_workspace_busy(reply: &serde_json::Value) -> bool {
+    let Some(result) = reply.get("result") else {
+        return false;
+    };
+    result.get("isError").and_then(serde_json::Value::as_bool) == Some(true)
+        && result
+            .pointer("/_meta/figlens/code")
+            .and_then(serde_json::Value::as_str)
+            == Some("workspace_busy")
+        && result
+            .get("content")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|content| {
+                content.len() == 1
+                    && content[0].get("type").and_then(serde_json::Value::as_str) == Some("text")
+                    && content[0].get("text").and_then(serde_json::Value::as_str)
+                        == Some(GATE_BUSY_TEXT)
+            })
+}
+
+#[cfg(debug_assertions)]
+enum RpcEvent {
+    Line(String),
+    Eof,
+    Error(String),
+    Timeout,
+}
+
+#[cfg(debug_assertions)]
+enum RpcWrite {
+    Send {
+        line: String,
+        done: std::sync::mpsc::Sender<Result<(), String>>,
+    },
+    Close {
+        done: std::sync::mpsc::Sender<()>,
+    },
+}
+
+/// A hold file owned by a test session. Clearing removes both the hold itself and its `.reached`
+/// marker; dropping is idempotent and never panics.
+#[cfg(debug_assertions)]
+struct HoldFile {
+    path: PathBuf,
+}
+
+#[cfg(debug_assertions)]
+impl HoldFile {
+    fn new(path: &Path) -> Result<Self, String> {
+        std::fs::write(path, "")
+            .map_err(|error| format!("cannot create hold {}: {error}", path.display()))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn reached_path(&self) -> PathBuf {
+        PathBuf::from(format!("{}.reached", self.path.display()))
+    }
+
+    fn clear(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(self.reached_path());
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for HoldFile {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// A portable RAII wrapper around a test MCP child and its hold file. Reader/writer threads are
+/// detached and never joined; every send, receive, drain, exit wait and cleanup uses an absolute
+/// deadline. Drop clears the hold, closes stdin, waits briefly, then kills and reaps the child
+/// if needed without panicking.
+#[cfg(debug_assertions)]
+struct HeldMcp {
+    child: Child,
+    writer: Option<std::sync::mpsc::Sender<RpcWrite>>,
+    events: std::sync::mpsc::Receiver<RpcEvent>,
+    status: Option<ExitStatus>,
+    hold: HoldFile,
+    reaped: std::sync::Arc<std::sync::Mutex<Option<ExitStatus>>>,
+}
+
+#[cfg(debug_assertions)]
+impl HeldMcp {
+    fn spawn(command: Command, hold_path: &Path, hold_stage: Option<&str>) -> Result<Self, String> {
+        Self::spawn_with(command, hold_path, hold_stage, &mut spawn_detached)
+    }
+
+    fn abort_spawn(mut self, error: String) -> Result<Self, String> {
+        self.hold.clear();
+        self.writer = None;
+        if self.status.is_none() {
+            let _ = self.child.kill();
+            let _ = self.poll_exit_until(Instant::now() + MCP_DROP_KILL_WAIT);
+        }
+        if let Ok(mut shared) = self.reaped.lock() {
+            *shared = self.status;
+        }
+        Err(error)
+    }
+
+    fn spawn_with(
+        mut command: Command,
+        hold_path: &Path,
+        hold_stage: Option<&str>,
+        spawn_thread: &mut dyn FnMut(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    ) -> Result<Self, String> {
+        let hold = HoldFile::new(hold_path)?;
+        command
+            .env_remove("FIGLENS_TEST_ORPHAN")
+            .env_remove("FIGLENS_TEST_HOLD");
+        if let Some(stage) = hold_stage {
+            command.env(
+                "FIGLENS_TEST_HOLD",
+                format!("{stage}:{}", hold.path().display()),
+            );
+        }
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let (event_tx, events) = std::sync::mpsc::sync_channel::<RpcEvent>(16);
+        let (writer, commands) = std::sync::mpsc::channel::<RpcWrite>();
+        let child = command
+            .spawn()
+            .map_err(|error| format!("cannot start MCP: {error}"))?;
+        // Protect the child with the RAII session before taking pipes or creating threads.
+        let mut session = Self {
+            child,
+            writer: None,
+            events,
+            status: None,
+            hold,
+            reaped: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        };
+        let Some(stdout) = session.child.stdout.take() else {
+            return session.abort_spawn("MCP stdout was not piped".to_owned());
+        };
+        let reader_task: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        let _ = event_tx.send(RpcEvent::Eof);
+                        break;
+                    }
+                    Ok(_) => {
+                        if line.ends_with('\n') {
+                            line.pop();
+                            if line.ends_with('\r') {
+                                line.pop();
+                            }
+                        }
+                        if event_tx.send(RpcEvent::Line(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = event_tx
+                            .send(RpcEvent::Error(format!("MCP output read failed: {error}")));
+                        break;
+                    }
+                }
+            }
+        });
+        if let Err(error) = spawn_thread(reader_task) {
+            return session.abort_spawn(format!("cannot start MCP reader thread: {error}"));
+        }
+        let Some(stdin) = session.child.stdin.take() else {
+            return session.abort_spawn("MCP stdin was not piped".to_owned());
+        };
+        let writer_task: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let mut stdin = stdin;
+            while let Ok(command) = commands.recv() {
+                match command {
+                    RpcWrite::Send { line, done } => {
+                        let result = writeln!(stdin, "{line}")
+                            .and_then(|_| stdin.flush())
+                            .map_err(|error| format!("MCP stdin write failed: {error}"));
+                        let _ = done.send(result);
+                    }
+                    RpcWrite::Close { done } => {
+                        drop(stdin);
+                        let _ = done.send(());
+                        return;
+                    }
+                }
+            }
+        });
+        if let Err(error) = spawn_thread(writer_task) {
+            return session.abort_spawn(format!("cannot start MCP writer thread: {error}"));
+        }
+        session.writer = Some(writer);
+        Ok(session)
+    }
+
+    fn reaped_handle(&self) -> std::sync::Arc<std::sync::Mutex<Option<ExitStatus>>> {
+        self.reaped.clone()
+    }
+
+    fn hold_path(&self) -> &Path {
+        self.hold.path()
+    }
+
+    fn hold_exists(&self) -> bool {
+        self.hold.path().exists()
+    }
+
+    fn clear_hold(&mut self) {
+        self.hold.clear();
+    }
+
+    fn wait_hold_reached_until(&self, deadline: Instant) -> Result<(), String> {
+        let reached = self.hold.reached_path();
+        loop {
+            if reached.exists() {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "timed out waiting for held stage at {}",
+                    reached.display()
+                ));
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(20)));
+        }
+    }
+
+    /// Calls `find` with a fresh request ID per attempt, retrying only the exact heavy-gate
+    /// `workspace_busy` refusal until `deadline`; any other failure is returned immediately.
+    fn find_retrying_gate_busy_until(
+        &mut self,
+        first_id: u64,
+        file: &str,
+        query: &str,
+        deadline: Instant,
+    ) -> Result<(serde_json::Value, usize), String> {
+        let mut id = first_id;
+        let mut attempts = 0usize;
+        loop {
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "timed out waiting for the heavy gate after {attempts} find attempts"
+                ));
+            }
+            let request = json!({
+                "jsonrpc":"2.0",
+                "id": id,
+                "method":"tools/call",
+                "params":{"name":"find","arguments":{"file":file,"query":query}}
+            });
+            let reply = self.rpc_until(request, deadline)?;
+            attempts += 1;
+            if reply
+                .pointer("/result/isError")
+                .and_then(serde_json::Value::as_bool)
+                == Some(false)
+            {
+                return Ok((reply, attempts));
+            }
+            if !is_gate_workspace_busy(&reply) {
+                return Err(format!(
+                    "find returned an error other than the heavy gate workspace_busy: {reply}"
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "timed out waiting for the heavy gate after {attempts} find attempts: {reply}"
+                ));
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(20)));
+            id += 1;
+        }
+    }
+
+    fn send_until(&mut self, request: &serde_json::Value, deadline: Instant) -> Result<(), String> {
+        let Some(writer) = self.writer.clone() else {
+            return Err("MCP stdin is closed".to_owned());
+        };
+        if deadline.saturating_duration_since(Instant::now()).is_zero() {
+            return Err("timed out sending MCP message".to_owned());
+        }
+        let (done, result) = std::sync::mpsc::channel();
+        writer
+            .send(RpcWrite::Send {
+                line: request.to_string(),
+                done,
+            })
+            .map_err(|_| "MCP stdin writer ended".to_owned())?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("timed out sending MCP message".to_owned());
+        }
+        match result.recv_timeout(remaining) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(error),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                Err("timed out sending MCP message".to_owned())
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err("MCP stdin writer ended".to_owned())
+            }
+        }
+    }
+
+    fn read_event(&self, deadline: Instant) -> RpcEvent {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return RpcEvent::Timeout;
+        }
+        match self.events.recv_timeout(remaining) {
+            Ok(event) => event,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => RpcEvent::Timeout,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => RpcEvent::Eof,
+        }
+    }
+
+    fn rpc_until(
+        &mut self,
+        request: serde_json::Value,
+        deadline: Instant,
+    ) -> Result<serde_json::Value, String> {
+        let id = request["id"]
+            .as_u64()
+            .ok_or_else(|| "MCP request needs a numeric id".to_owned())?;
+        self.send_until(&request, deadline)?;
+        match self.read_event(deadline) {
+            RpcEvent::Line(line) => {
+                let reply: serde_json::Value = serde_json::from_str(&line)
+                    .map_err(|error| format!("MCP output was not JSON: {error}: {line}"))?;
+                if reply["id"].as_u64() != Some(id) {
+                    return Err(format!(
+                        "unexpected MCP reply while waiting for id {id}: {reply}"
+                    ));
+                }
+                Ok(reply)
+            }
+            RpcEvent::Eof => Err(format!("MCP output ended before reply id {id}")),
+            RpcEvent::Error(error) => Err(format!("{error} while waiting for MCP reply id {id}")),
+            RpcEvent::Timeout => Err(format!("timed out waiting for MCP reply id {id}")),
+        }
+    }
+
+    fn close_stdin_until(&mut self, deadline: Instant) -> Result<(), String> {
+        let Some(writer) = self.writer.take() else {
+            return Ok(());
+        };
+        let (done, ack) = std::sync::mpsc::channel::<()>();
+        if writer.send(RpcWrite::Close { done }).is_err() {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("timed out closing MCP stdin".to_owned());
+        }
+        match ack.recv_timeout(remaining) {
+            Ok(()) => Ok(()),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                Err("timed out closing MCP stdin".to_owned())
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(()),
+        }
+    }
+
+    fn drain_to_eof_until(&mut self, deadline: Instant) -> Result<(), String> {
+        match self.read_event(deadline) {
+            RpcEvent::Eof => Ok(()),
+            RpcEvent::Line(line) => Err(format!("extra MCP output before EOF: {line}")),
+            RpcEvent::Error(error) => Err(format!("{error} while waiting for MCP output EOF")),
+            RpcEvent::Timeout => Err("timed out waiting for MCP output EOF".to_owned()),
+        }
+    }
+
+    fn set_status(&mut self, status: ExitStatus) {
+        self.status = Some(status);
+        if let Ok(mut shared) = self.reaped.lock() {
+            *shared = Some(status);
+        }
+    }
+
+    fn poll_exit_until(&mut self, deadline: Instant) -> Result<ExitStatus, String> {
+        if let Some(status) = self.status {
+            return Ok(status);
+        }
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    self.set_status(status);
+                    return Ok(status);
+                }
+                Ok(None) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err("timed out waiting for MCP server exit".to_owned());
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(2)));
+                }
+                Err(error) => return Err(format!("MCP server wait failed: {error}")),
+            }
+        }
+    }
+
+    /// Closes stdin, drains output to EOF and waits for exit under one absolute deadline.
+    fn shutdown(&mut self, deadline: Instant) -> Result<ExitStatus, String> {
+        if let Some(status) = self.status {
+            self.hold.clear();
+            return Ok(status);
+        }
+        self.close_stdin_until(deadline)?;
+        self.drain_to_eof_until(deadline)?;
+        let status = self.poll_exit_until(deadline)?;
+        self.hold.clear();
+        Ok(status)
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for HeldMcp {
+    fn drop(&mut self) {
+        self.hold.clear();
+        if self.status.is_none() {
+            let deadline = Instant::now() + MCP_DROP_CLOSE_GRACE;
+            let _ = self.close_stdin_until(deadline);
+            let _ = self.poll_exit_until(deadline);
+            if self.status.is_none() {
+                let _ = self.child.kill();
+                let _ = self.poll_exit_until(Instant::now() + MCP_DROP_KILL_WAIT);
+            }
+        }
+        self.writer = None;
+        if let Ok(mut shared) = self.reaped.lock() {
+            *shared = self.status;
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+fn assert_reaped(reaped: &std::sync::Arc<std::sync::Mutex<Option<ExitStatus>>>) {
+    let status = reaped
+        .lock()
+        .unwrap_or_else(|_| panic!("reaped status lock was poisoned"));
+    assert!(status.is_some(), "MCP child was not reaped");
+}
+
+#[cfg(debug_assertions)]
+fn assert_no_fake_tools_called() {
+    if let Some(path) = std::env::var_os("FIGLENS_TEST_FAKE_TOOL_MARKER") {
+        let path = PathBuf::from(path);
+        assert!(
+            !path.exists(),
+            "external ps/kill was invoked (marker {} exists)",
+            path.display()
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+fn assert_no_held_locks(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        let unheld = file.try_lock_shared().is_ok();
+        if unheld {
+            let _ = file.unlock();
+        }
+        assert!(unheld, "lock {} is still held", path.display());
+    }
+}
+
+#[cfg(debug_assertions)]
+fn assert_no_claim_files(workspace: &Path) {
+    let claims = workspace.join("claims");
+    let mut files = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&claims) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_file()) {
+                files.push(entry.path());
+            }
+        }
+    }
+    assert!(files.is_empty(), "claim files remained: {files:?}");
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn test_process_exists(pid: u32) -> bool {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return false;
+    }
+    let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn wait_for_file(path: &Path, deadline: Instant) -> bool {
+    while !path.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    path.exists()
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn recorded_pid(path: &Path) -> u32 {
+    std::fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("cannot read recorded pid {}: {error}", path.display()))
+        .trim()
+        .parse()
+        .unwrap_or_else(|error| {
+            panic!(
+                "recorded pid in {} was not numeric: {error}",
+                path.display()
+            )
+        })
+}
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
+fn assert_recorded_worker_pids_gone_until(dir: &Path, deadline: Instant) {
+    let mut pids = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Ok(name) = entry.file_name().into_string()
+                && let Ok(pid) = name.parse::<u32>()
+            {
+                pids.push(pid);
+            }
+        }
+    }
+    assert!(
+        !pids.is_empty(),
+        "no derived worker pid was recorded in {}",
+        dir.display()
+    );
+    for pid in pids {
+        let proc = PathBuf::from(format!("/proc/{pid}"));
+        while proc.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !proc.exists(),
+            "derived worker pid {pid} remained (live or zombie)"
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "<non-string panic>".to_owned()
+    }
+}
+
+#[cfg(debug_assertions)]
+fn fake_mcp_command(mode: &str) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["__fake-mcp", mode]);
+    command
+}
+
+#[cfg(debug_assertions)]
+fn fake_tool_error(id: &serde_json::Value, code: &str, message: &str) -> serde_json::Value {
+    json!({
+        "jsonrpc":"2.0",
+        "id": id,
+        "result": {
+            "_meta":{"figlens":{"code":code,"nextStep":"retry"}},
+            "content":[{"text":message,"type":"text"}],
+            "isError":true
+        }
+    })
+}
+
+#[cfg(debug_assertions)]
+fn record_fake_rpc_id(id: &serde_json::Value) {
+    if let Some(path) = std::env::var_os("FIGLENS_TEST_RPC_LOG") {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        writeln!(file, "{}", id.as_u64().unwrap_or(u64::MAX)).unwrap();
+    }
+}
+
+#[cfg(debug_assertions)]
+fn fake_mcp(mode: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let read_request = || -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        let mut line = String::new();
+        stdin.lock().read_line(&mut line)?;
+        Ok(serde_json::from_str(line.trim())?)
+    };
+    match mode {
+        "silent" | "deaf" => {
+            std::thread::sleep(Duration::from_secs(3600));
+        }
+        "flood" => {
+            let mut out = stdout.lock();
+            for n in 0..512u64 {
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"jsonrpc":"2.0","id":9000+n,"error":{"code":-1,"message":"flood"}})
+                )?;
+            }
+            out.flush()?;
+            std::thread::sleep(Duration::from_secs(3600));
+        }
+        "late" => {
+            let request = read_request()?;
+            let id = request["id"].clone();
+            {
+                let mut out = stdout.lock();
+                writeln!(out, "{}", json!({"jsonrpc":"2.0","id":id,"result":{}}))?;
+                out.flush()?;
+            }
+            let mut sink = String::new();
+            stdin.lock().read_to_string(&mut sink)?;
+            let mut out = stdout.lock();
+            writeln!(out, "{}", json!({"jsonrpc":"2.0","id":9000,"result":{}}))?;
+            out.flush()?;
+        }
+        "exit-hang" => {
+            let request = read_request()?;
+            let id = request["id"].clone();
+            {
+                let mut out = stdout.lock();
+                writeln!(out, "{}", json!({"jsonrpc":"2.0","id":id,"result":{}}))?;
+                out.flush()?;
+            }
+            #[cfg(unix)]
+            unsafe {
+                libc::close(1);
+            }
+            std::thread::sleep(Duration::from_secs(3600));
+        }
+        "hold-open" => {
+            let request = read_request()?;
+            let id = request["id"].clone();
+            let mut out = stdout.lock();
+            writeln!(out, "{}", json!({"jsonrpc":"2.0","id":id,"result":{}}))?;
+            out.flush()?;
+            std::thread::sleep(Duration::from_secs(3600));
+        }
+        "env" => {
+            let request = read_request()?;
+            let id = request["id"].clone();
+            let result = json!({
+                "orphan": std::env::var_os("FIGLENS_TEST_ORPHAN").is_some(),
+                "hold": std::env::var_os("FIGLENS_TEST_HOLD").is_some(),
+            });
+            let mut out = stdout.lock();
+            writeln!(out, "{}", json!({"jsonrpc":"2.0","id":id,"result":result}))?;
+            out.flush()?;
+            std::thread::sleep(Duration::from_secs(3600));
+        }
+        "record-pid" => {
+            if let Some(file) = std::env::var_os("FIGLENS_TEST_PID_FILE") {
+                std::fs::write(file, std::process::id().to_string())?;
+            }
+            std::thread::sleep(Duration::from_secs(3600));
+        }
+        "gate-busy" | "gate-then-other" | "other-error" | "wrong-workspace-busy" => {
+            let mut served = 0usize;
+            loop {
+                let request = read_request()?;
+                let id = request["id"].clone();
+                record_fake_rpc_id(&id);
+                served += 1;
+                let (code, message) = match (mode, served) {
+                    ("gate-busy", _) | ("gate-then-other", 1) => ("workspace_busy", GATE_BUSY_TEXT),
+                    ("gate-then-other", _) => ("operation_failed", "not the heavy gate"),
+                    ("other-error", _) => ("operation_failed", "not the heavy gate"),
+                    ("wrong-workspace-busy", _) => {
+                        ("workspace_busy", "a different workspace_busy failure")
+                    }
+                    _ => unreachable!(),
+                };
+                let mut out = stdout.lock();
+                writeln!(out, "{}", fake_tool_error(&id, code, message))?;
+                out.flush()?;
+            }
+        }
+        other => return Err(format!("unknown fake MCP mode {other}").into()),
+    }
+    Ok(())
+}
+const CLI_TIMEOUT: Duration = Duration::from_secs(60);
+const CLI_KILL_WAIT: Duration = Duration::from_secs(1);
+
+enum CliEvent {
+    Out(Vec<u8>),
+    Err(Vec<u8>),
+    OutEof,
+    ErrEof,
+    OutFailed(String),
+    ErrFailed(String),
+}
+
+struct CliChild {
+    child: std::process::Child,
+    status: Option<std::process::ExitStatus>,
+}
+
+impl CliChild {
+    fn new(child: std::process::Child) -> Self {
+        Self {
+            child,
+            status: None,
+        }
+    }
+
+    fn poll_exit_until(&mut self, deadline: Instant) -> Result<std::process::ExitStatus, String> {
+        if let Some(status) = self.status {
+            return Ok(status);
+        }
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    self.status = Some(status);
+                    return Ok(status);
+                }
+                Ok(None) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err("timed out waiting for CLI process".to_owned());
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                }
+                Err(error) => return Err(format!("cannot wait for CLI process: {error}")),
+            }
+        }
+    }
+}
+
+impl Drop for CliChild {
+    fn drop(&mut self) {
+        if self.status.is_none() {
+            let _ = self.child.kill();
+            let _ = self.poll_exit_until(Instant::now() + CLI_KILL_WAIT);
+        }
+    }
+}
+
+fn read_cli_pipe(
+    mut pipe: impl std::io::Read + Send + 'static,
+    is_stdout: bool,
+    tx: std::sync::mpsc::SyncSender<CliEvent>,
+) {
+    let mut buf = [0u8; 8192];
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => {
+                let _ = tx.send(if is_stdout {
+                    CliEvent::OutEof
+                } else {
+                    CliEvent::ErrEof
+                });
+                return;
+            }
+            Ok(n) => {
+                let chunk = buf[..n].to_vec();
+                let event = if is_stdout {
+                    CliEvent::Out(chunk)
+                } else {
+                    CliEvent::Err(chunk)
+                };
+                if tx.send(event).is_err() {
+                    return;
+                }
+            }
+            Err(error) => {
+                let _ = tx.send(if is_stdout {
+                    CliEvent::OutFailed(error.to_string())
+                } else {
+                    CliEvent::ErrFailed(error.to_string())
+                });
+                return;
+            }
+        }
+    }
+}
+
+fn spawn_detached(task: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    std::thread::Builder::new().spawn(task).map(|_| ())
+}
+
+fn run_cli_until(
+    mut command: std::process::Command,
+    deadline: Instant,
+) -> Result<std::process::Output, String> {
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = command
+        .spawn()
+        .map_err(|error| format!("cannot start CLI: {error}"))?;
+    let mut cli = CliChild::new(child);
+    let Some(stdout) = cli.child.stdout.take() else {
+        return Err("CLI stdout was not piped".to_owned());
+    };
+    let Some(stderr) = cli.child.stderr.take() else {
+        return Err("CLI stderr was not piped".to_owned());
+    };
+    let (tx, events) = std::sync::mpsc::sync_channel::<CliEvent>(16);
+    let out_tx = tx.clone();
+    spawn_detached(Box::new(move || read_cli_pipe(stdout, true, out_tx)))
+        .map_err(|error| format!("cannot start CLI stdout reader: {error}"))?;
+    let err_tx = tx.clone();
+    spawn_detached(Box::new(move || read_cli_pipe(stderr, false, err_tx)))
+        .map_err(|error| format!("cannot start CLI stderr reader: {error}"))?;
+    drop(tx);
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut stdout_eof = false;
+    let mut stderr_eof = false;
+    loop {
+        if cli.status.is_none() {
+            match cli.child.try_wait() {
+                Ok(Some(status)) => cli.status = Some(status),
+                Ok(None) => {}
+                Err(error) => return Err(format!("cannot wait for CLI process: {error}")),
+            }
+        }
+        if cli.status.is_some() && stdout_eof && stderr_eof {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(if cli.status.is_none() {
+                "timed out waiting for CLI process".to_owned()
+            } else {
+                "timed out waiting for CLI output EOF".to_owned()
+            });
+        }
+        match events.recv_timeout(remaining.min(Duration::from_millis(10))) {
+            Ok(CliEvent::Out(chunk)) => stdout.extend_from_slice(&chunk),
+            Ok(CliEvent::Err(chunk)) => stderr.extend_from_slice(&chunk),
+            Ok(CliEvent::OutEof) => stdout_eof = true,
+            Ok(CliEvent::ErrEof) => stderr_eof = true,
+            Ok(CliEvent::OutFailed(error)) => {
+                return Err(format!("CLI stdout read failed: {error}"));
+            }
+            Ok(CliEvent::ErrFailed(error)) => {
+                return Err(format!("CLI stderr read failed: {error}"));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if !(stdout_eof && stderr_eof) {
+                    return Err("CLI output reader ended before EOF".to_owned());
+                }
+            }
+        }
+    }
+    let status = cli.status.expect("CLI exit status was recorded");
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// A successful CLI call's JSON report.
 fn cli(args: &[&str]) -> serde_json::Value {
-    let out = figlens(args).output().unwrap();
+    let out = run_cli_until(figlens(args), Instant::now() + CLI_TIMEOUT)
+        .unwrap_or_else(|error| panic!("{args:?}: {error}"));
     assert!(
         out.status.success(),
         "{args:?}: {}",
@@ -2631,6 +3548,666 @@ fn names_rebuild_not_embed(reply: &serde_json::Value) {
     );
 }
 
+#[cfg(debug_assertions)]
+fn mcp_derived_model_jobs_are_gated_and_serialized() {
+    let dir = test_support::TestDir::new();
+    let (prepared, fig) = indexed(&dir, true);
+    let ws = prepared["workspaceId"].as_str().unwrap();
+    let fig_str = fig.to_str().unwrap();
+    let workspace = PathBuf::from(prepared["paths"]["workspace"].as_str().unwrap());
+    #[cfg(target_os = "linux")]
+    let worker_pids = {
+        let pids = std::path::absolute(dir.join("worker-pids")).unwrap();
+        std::fs::create_dir(&pids).unwrap();
+        pids
+    };
+    configured_vision(&dir);
+    let first_visual = cli(&["index", "visual", "--id", ws, "--scope", "0:0"]);
+    assert_eq!(
+        first_visual["jobs"][0]["state"], "succeeded",
+        "{first_visual}"
+    );
+    let conn = db(&prepared);
+
+    // A rebuild with both profiles derives an embed and a visual job on the model lane. Hold
+    // the embed: the visual job must still be queued, and interactive heavy work must not
+    // overlap the held derived job.
+    let embed_hold = std::path::absolute(dir.join("embed.hold")).unwrap();
+    let mut command = figlens(&["mcp"]);
+    command.env("FIGLENS_HEAVY_WAIT_MS", "250");
+    // Hold the model worker alive after its publish/success write but before exit, so the
+    // post-job find deterministically meets the still-held heavy gate and must retry.
+    command.env("SEMANTIC_WORKER_EXIT_DELAY_MS", "2000");
+    #[cfg(target_os = "linux")]
+    command.env("SEMANTIC_CHILD_PIDS", &worker_pids);
+    let mut mcp = HeldMcp::spawn(command, &embed_hold, Some("embed")).unwrap();
+    let refresh = mcp
+        .rpc_until(
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"index",
+                "arguments":{"action":"rebuild","workspaceId":ws,"scope":"0:0"}}}),
+            Instant::now() + MCP_RPC_TIMEOUT,
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(refresh["result"]["isError"], false, "{refresh}");
+    mcp.wait_hold_reached_until(Instant::now() + Duration::from_secs(60))
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT count(*) FROM jobs WHERE kind = 'embed' AND state = 'running'",
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT count(*) FROM jobs WHERE kind = 'visual' AND state = 'running'",
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT count(*) FROM jobs WHERE state IN ('queued', 'running')",
+        ),
+        2
+    );
+    let blocked = mcp
+        .rpc_until(
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"find",
+                "arguments":{"file":fig_str,"query":"first"}}}),
+            Instant::now() + MCP_RPC_TIMEOUT,
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(
+        blocked["result"]["_meta"]["figlens"]["code"], "workspace_busy",
+        "{blocked}"
+    );
+
+    mcp.clear_hold();
+    assert!(!mcp.hold_exists(), "embed hold remained after clearing");
+    let idle = Instant::now() + Duration::from_secs(60);
+    while count(
+        &conn,
+        "SELECT count(*) FROM jobs WHERE state IN ('queued', 'running')",
+    ) > 0
+    {
+        assert!(Instant::now() < idle, "derived jobs never finished");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT count(*) FROM jobs WHERE kind = 'visual' AND state = 'succeeded'",
+        ),
+        2
+    );
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT count(*) FROM jobs WHERE kind = 'embed' AND state = 'succeeded'",
+        ),
+        1
+    );
+    let deadline = Instant::now() + MCP_RPC_TIMEOUT;
+    let (found, attempts) = mcp
+        .find_retrying_gate_busy_until(4, fig_str, "first", deadline)
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert!(
+        attempts >= 2,
+        "post-publication worker delay did not exercise the gate retry: {attempts} attempt(s)"
+    );
+    assert_eq!(found["result"]["isError"], false, "{found}");
+    let status = mcp
+        .shutdown(Instant::now() + MCP_RPC_TIMEOUT)
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert!(status.success(), "MCP server exited with {status}");
+    drop(mcp);
+    assert!(!embed_hold.exists(), "embed hold path remained");
+
+    // Hold the derived visual render: embed has finished first, and the held visual blocks
+    // interactive heavy work until it finishes.
+    let render_hold = std::path::absolute(dir.join("render.hold")).unwrap();
+    let mut command = figlens(&["mcp"]);
+    command.env("FIGLENS_HEAVY_WAIT_MS", "250");
+    // Hold the model worker alive after its publish/success write but before exit, so the
+    // post-job find deterministically meets the still-held heavy gate and must retry.
+    command.env("SEMANTIC_WORKER_EXIT_DELAY_MS", "2000");
+    #[cfg(target_os = "linux")]
+    command.env("SEMANTIC_CHILD_PIDS", &worker_pids);
+    let mut mcp = HeldMcp::spawn(command, &render_hold, Some("render")).unwrap();
+    let refresh = mcp
+        .rpc_until(
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"index",
+                "arguments":{"action":"rebuild","workspaceId":ws,"scope":"0:0"}}}),
+            Instant::now() + MCP_RPC_TIMEOUT,
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(refresh["result"]["isError"], false, "{refresh}");
+    mcp.wait_hold_reached_until(Instant::now() + Duration::from_secs(60))
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT count(*) FROM jobs WHERE kind = 'visual' AND state = 'running'",
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT count(*) FROM jobs WHERE kind = 'embed' AND state = 'running'",
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT count(*) FROM jobs WHERE state IN ('queued', 'running')",
+        ),
+        1
+    );
+    let blocked = mcp
+        .rpc_until(
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"find",
+                "arguments":{"file":fig_str,"query":"first"}}}),
+            Instant::now() + MCP_RPC_TIMEOUT,
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(
+        blocked["result"]["_meta"]["figlens"]["code"], "workspace_busy",
+        "{blocked}"
+    );
+    mcp.clear_hold();
+    assert!(!mcp.hold_exists(), "render hold remained after clearing");
+    let idle = Instant::now() + Duration::from_secs(60);
+    while count(
+        &conn,
+        "SELECT count(*) FROM jobs WHERE state IN ('queued', 'running')",
+    ) > 0
+    {
+        assert!(Instant::now() < idle, "derived jobs never finished");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT count(*) FROM jobs WHERE kind = 'visual' AND state = 'succeeded'",
+        ),
+        3
+    );
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT count(*) FROM jobs WHERE kind = 'embed' AND state = 'succeeded'",
+        ),
+        2
+    );
+    let deadline = Instant::now() + MCP_RPC_TIMEOUT;
+    let (found, attempts) = mcp
+        .find_retrying_gate_busy_until(4, fig_str, "first", deadline)
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert!(
+        attempts >= 2,
+        "post-publication worker delay did not exercise the gate retry: {attempts} attempt(s)"
+    );
+    assert_eq!(found["result"]["isError"], false, "{found}");
+    let status = mcp
+        .shutdown(Instant::now() + MCP_RPC_TIMEOUT)
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert!(status.success(), "MCP server exited with {status}");
+    drop(mcp);
+    assert!(!render_hold.exists(), "render hold path remained");
+    // Exit was proven by shutdown's reaped status. Descendant model workers, hold files and
+    // auxiliary lock residue are checked while the fixture directory still exists.
+    #[cfg(target_os = "linux")]
+    assert_recorded_worker_pids_gone_until(&worker_pids, Instant::now() + Duration::from_secs(2));
+    assert_no_claim_files(&workspace);
+    assert_no_held_locks(&workspace.join("owners"));
+    assert_no_fake_tools_called();
+}
+
+#[cfg(debug_assertions)]
+fn mcp_find_gate_busy_retry_times_out_and_does_not_swallow_other_errors() {
+    let dir = test_support::TestDir::new();
+    let exact = fake_tool_error(&json!(1), "workspace_busy", GATE_BUSY_TEXT);
+    assert!(is_gate_workspace_busy(&exact));
+    assert!(!is_gate_workspace_busy(&fake_tool_error(
+        &json!(1),
+        "workspace_busy",
+        "a different workspace_busy failure"
+    )));
+    assert!(!is_gate_workspace_busy(&fake_tool_error(
+        &json!(1),
+        "operation_failed",
+        GATE_BUSY_TEXT
+    )));
+    assert!(!is_gate_workspace_busy(&json!({
+        "jsonrpc":"2.0","id":1,"result":{"content":[],"isError":false}
+    })));
+
+    let ids_path = std::path::absolute(dir.join("gate-busy.ids")).unwrap();
+    let hold = std::path::absolute(dir.join("gate-busy.hold")).unwrap();
+    let mut command = fake_mcp_command("gate-busy");
+    command.env("FIGLENS_TEST_RPC_LOG", &ids_path);
+    let mut session = HeldMcp::spawn(command, &hold, None).unwrap();
+    let started = Instant::now();
+    let error = session
+        .find_retrying_gate_busy_until(
+            10,
+            "unused.fig",
+            "first",
+            started + Duration::from_millis(250),
+        )
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(
+        error.contains("timed out waiting for the heavy gate"),
+        "{error}"
+    );
+    assert!(elapsed >= Duration::from_millis(200), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    drop(session);
+    assert!(!hold.exists(), "gate-busy hold remained");
+    let ids: Vec<u64> = std::fs::read_to_string(&ids_path)
+        .unwrap()
+        .lines()
+        .map(|line| line.parse().unwrap())
+        .collect();
+    assert!(
+        ids.len() >= 2,
+        "persistent gate busy was not retried: {ids:?}"
+    );
+    assert_eq!(ids[0], 10);
+    assert!(ids.windows(2).all(|pair| pair[1] == pair[0] + 1), "{ids:?}");
+
+    for (mode, needle, expected) in [
+        ("other-error", "not the heavy gate", vec![20]),
+        (
+            "wrong-workspace-busy",
+            "a different workspace_busy failure",
+            vec![20],
+        ),
+        ("gate-then-other", "not the heavy gate", vec![20, 21]),
+    ] {
+        let ids_name = format!("{mode}.ids");
+        let hold_name = format!("{mode}.hold");
+        let ids_path = std::path::absolute(dir.join(&ids_name)).unwrap();
+        let hold = std::path::absolute(dir.join(&hold_name)).unwrap();
+        let mut command = fake_mcp_command(mode);
+        command.env("FIGLENS_TEST_RPC_LOG", &ids_path);
+        let mut session = HeldMcp::spawn(command, &hold, None).unwrap();
+        let started = Instant::now();
+        let error = session
+            .find_retrying_gate_busy_until(
+                20,
+                "unused.fig",
+                "first",
+                started + Duration::from_secs(5),
+            )
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(error.contains(needle), "{mode}: {error}");
+        assert!(elapsed < Duration::from_secs(2), "{mode}: {elapsed:?}");
+        drop(session);
+        assert!(!hold.exists(), "{mode}: hold remained");
+        let ids: Vec<u64> = std::fs::read_to_string(&ids_path)
+            .unwrap()
+            .lines()
+            .map(|line| line.parse().unwrap())
+            .collect();
+        assert_eq!(ids, expected, "{mode}: unexpected retry sequence");
+    }
+    assert_no_fake_tools_called();
+}
+
+#[cfg(debug_assertions)]
+fn mcp_rpc_session_times_out_on_a_silent_child_and_reaps_it() {
+    let dir = test_support::TestDir::new();
+    let hold = std::path::absolute(dir.join("silent.hold")).unwrap();
+    let mut session = HeldMcp::spawn(fake_mcp_command("silent"), &hold, None).unwrap();
+    let reaped = session.reaped_handle();
+    let started = Instant::now();
+    let error = session
+        .rpc_until(
+            json!({"jsonrpc":"2.0","id":1,"method":"ping"}),
+            Instant::now() + Duration::from_millis(200),
+        )
+        .unwrap_err();
+    assert!(
+        error.contains("timed out waiting for MCP reply id 1"),
+        "{error}"
+    );
+    drop(session);
+    assert_reaped(&reaped);
+    assert!(!hold.exists(), "silent-child hold remained");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_no_fake_tools_called();
+}
+
+#[cfg(debug_assertions)]
+fn mcp_rpc_session_times_out_on_a_blocked_write_and_reaps_the_child() {
+    let dir = test_support::TestDir::new();
+    let hold = std::path::absolute(dir.join("deaf.hold")).unwrap();
+    let mut session = HeldMcp::spawn(fake_mcp_command("deaf"), &hold, None).unwrap();
+    let reaped = session.reaped_handle();
+    let started = Instant::now();
+    let huge = "x".repeat(1_000_000);
+    let error = session
+        .rpc_until(
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"find",
+                "arguments":{"query":huge}}}),
+            Instant::now() + Duration::from_millis(200),
+        )
+        .unwrap_err();
+    assert!(error.contains("timed out sending MCP message"), "{error}");
+    drop(session);
+    assert_reaped(&reaped);
+    assert!(!hold.exists(), "deaf-child hold remained");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_no_fake_tools_called();
+}
+
+#[cfg(debug_assertions)]
+fn mcp_rpc_session_rejects_flooded_extra_error_replies_and_reaps_the_child() {
+    let dir = test_support::TestDir::new();
+    let hold = std::path::absolute(dir.join("flood.hold")).unwrap();
+    let mut session = HeldMcp::spawn(fake_mcp_command("flood"), &hold, None).unwrap();
+    let reaped = session.reaped_handle();
+    let started = Instant::now();
+    let error = session
+        .rpc_until(
+            json!({"jsonrpc":"2.0","id":1,"method":"ping"}),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap_err();
+    assert!(
+        error.contains("unexpected MCP reply while waiting for id 1") && error.contains("9000"),
+        "{error}"
+    );
+    drop(session);
+    assert_reaped(&reaped);
+    assert!(!hold.exists(), "flood-child hold remained");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_no_fake_tools_called();
+}
+
+#[cfg(debug_assertions)]
+fn mcp_rpc_session_rejects_a_late_reply_while_draining_eof() {
+    let dir = test_support::TestDir::new();
+    let hold = std::path::absolute(dir.join("late.hold")).unwrap();
+    let mut session = HeldMcp::spawn(fake_mcp_command("late"), &hold, None).unwrap();
+    let reaped = session.reaped_handle();
+    let started = Instant::now();
+    let reply = session
+        .rpc_until(
+            json!({"jsonrpc":"2.0","id":1,"method":"ping"}),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(reply["result"], json!({}), "{reply}");
+    let error = session
+        .shutdown(Instant::now() + Duration::from_secs(1))
+        .unwrap_err();
+    assert!(
+        error.contains("extra MCP output before EOF") && error.contains("9000"),
+        "{error}"
+    );
+    drop(session);
+    assert_reaped(&reaped);
+    assert!(!hold.exists(), "late-child hold remained");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_no_fake_tools_called();
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn mcp_rpc_session_bounds_drain_and_exit_when_the_child_refuses_to_exit() {
+    let dir = test_support::TestDir::new();
+    let hold = std::path::absolute(dir.join("refuse.hold")).unwrap();
+    let mut session = HeldMcp::spawn(fake_mcp_command("exit-hang"), &hold, None).unwrap();
+    let reaped = session.reaped_handle();
+    let started = Instant::now();
+    let reply = session
+        .rpc_until(
+            json!({"jsonrpc":"2.0","id":1,"method":"ping"}),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(reply["result"], json!({}), "{reply}");
+    let error = session
+        .shutdown(Instant::now() + Duration::from_millis(400))
+        .unwrap_err();
+    assert!(
+        error.contains("timed out waiting for MCP server exit"),
+        "{error}"
+    );
+    drop(session);
+    assert_reaped(&reaped);
+    assert!(!hold.exists(), "refuse-exit hold remained");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_no_fake_tools_called();
+}
+
+#[cfg(debug_assertions)]
+fn mcp_rpc_session_drop_clears_hold_and_orphan_and_reaps_on_panic() {
+    let dir = test_support::TestDir::new();
+    let hold = std::path::absolute(dir.join("panic.hold")).unwrap();
+    let mut command = fake_mcp_command("env");
+    command
+        .env("FIGLENS_TEST_ORPHAN", "1")
+        .env("FIGLENS_TEST_HOLD", "embed:/stale");
+    let mut session = HeldMcp::spawn(command, &hold, None).unwrap();
+    let reaped = session.reaped_handle();
+    let hold_path = session.hold_path().to_path_buf();
+    let started = Instant::now();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let reply = session
+            .rpc_until(
+                json!({"jsonrpc":"2.0","id":1,"method":"ping"}),
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(
+            reply["result"]["orphan"],
+            json!(false),
+            "MCP child inherited FIGLENS_TEST_ORPHAN: {reply}"
+        );
+        assert_eq!(
+            reply["result"]["hold"],
+            json!(false),
+            "MCP child inherited FIGLENS_TEST_HOLD: {reply}"
+        );
+        assert!(session.hold_exists(), "hold was cleared before the panic");
+        panic!("injected panic while the MCP session is live");
+    }));
+    let payload = outcome.expect_err("the injected panic must unwind the session");
+    let message = panic_text(payload);
+    assert!(
+        message.contains("injected panic while the MCP session is live"),
+        "unexpected panic: {message}"
+    );
+    assert!(!hold_path.exists(), "hold file remained after panic drop");
+    assert_reaped(&reaped);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_no_fake_tools_called();
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn mcp_session_reader_thread_spawn_failure_cleans_up_child_and_hold() {
+    let dir = test_support::TestDir::new();
+    let hold = std::path::absolute(dir.join("reader-fail.hold")).unwrap();
+    let pid_file = std::path::absolute(dir.join("reader-fail.pid")).unwrap();
+    let mut calls = 0usize;
+    let mut saw_pid = false;
+    let mut spawn_thread = |task: Box<dyn FnOnce() + Send>| -> std::io::Result<()> {
+        calls += 1;
+        saw_pid = wait_for_file(&pid_file, Instant::now() + Duration::from_secs(2));
+        drop(task);
+        Err(std::io::Error::other(
+            "injected reader thread spawn failure",
+        ))
+    };
+    let mut command = fake_mcp_command("record-pid");
+    command.env("FIGLENS_TEST_PID_FILE", &pid_file);
+    let started = Instant::now();
+    let error = HeldMcp::spawn_with(command, &hold, None, &mut spawn_thread)
+        .err()
+        .expect("reader thread spawn failure must fail the spawn");
+    let elapsed = started.elapsed();
+    assert_eq!(calls, 1, "reader spawn was not the first attempt");
+    assert!(
+        saw_pid,
+        "fake child did not start before the injected failure"
+    );
+    assert!(error.contains("reader thread"), "{error}");
+    assert!(!hold.exists(), "hold remained after reader thread failure");
+    let pid = recorded_pid(&pid_file);
+    assert!(
+        !test_process_exists(pid),
+        "child {pid} remained after reader thread failure"
+    );
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    assert_no_fake_tools_called();
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn mcp_session_writer_thread_spawn_failure_cleans_up_child_and_hold() {
+    let dir = test_support::TestDir::new();
+    let hold = std::path::absolute(dir.join("writer-fail.hold")).unwrap();
+    let pid_file = std::path::absolute(dir.join("writer-fail.pid")).unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let mut calls = 0usize;
+    let mut saw_pid = false;
+    let mut spawn_thread = |task: Box<dyn FnOnce() + Send>| -> std::io::Result<()> {
+        calls += 1;
+        saw_pid = wait_for_file(&pid_file, Instant::now() + Duration::from_secs(2));
+        if calls == 1 {
+            let done = done_tx.clone();
+            std::thread::Builder::new()
+                .spawn(move || {
+                    task();
+                    let _ = done.send(());
+                })
+                .map(|_| ())
+        } else {
+            drop(task);
+            Err(std::io::Error::other(
+                "injected writer thread spawn failure",
+            ))
+        }
+    };
+    let mut command = fake_mcp_command("record-pid");
+    command.env("FIGLENS_TEST_PID_FILE", &pid_file);
+    let started = Instant::now();
+    let error = HeldMcp::spawn_with(command, &hold, None, &mut spawn_thread)
+        .err()
+        .expect("writer thread spawn failure must fail the spawn");
+    let elapsed = started.elapsed();
+    assert_eq!(
+        calls, 2,
+        "reader then writer thread spawn must be attempted"
+    );
+    assert!(
+        saw_pid,
+        "fake child did not start before the injected failure"
+    );
+    assert!(error.contains("writer thread"), "{error}");
+    assert!(!hold.exists(), "hold remained after writer thread failure");
+    assert!(
+        done_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+        "reader thread did not stop after cleanup"
+    );
+    let pid = recorded_pid(&pid_file);
+    assert!(
+        !test_process_exists(pid),
+        "child {pid} remained after writer thread failure"
+    );
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    assert_no_fake_tools_called();
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn cli_preparation_times_out_on_a_silent_child_and_reaps_it() {
+    let dir = test_support::TestDir::new();
+    let pid_file = std::path::absolute(dir.join("silent-cli.pid")).unwrap();
+    let mut command = Command::new("sh");
+    command
+        .args([
+            "-c",
+            "printf '%s' $$ > \"$FIGLENS_TEST_CLI_PID\"; exec sleep 30",
+        ])
+        .env("FIGLENS_TEST_CLI_PID", &pid_file);
+    let started = Instant::now();
+    let error = run_cli_until(command, started + Duration::from_millis(400)).unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(
+        error.contains("timed out waiting for CLI process"),
+        "{error}"
+    );
+    assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    assert!(pid_file.exists(), "silent CLI did not record its pid");
+    let pid = recorded_pid(&pid_file);
+    assert!(
+        !test_process_exists(pid),
+        "silent CLI child {pid} remained after the deadline"
+    );
+    assert_no_fake_tools_called();
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn cli_preparation_drains_a_blocked_output_pipe_under_deadline_and_reaps_the_child() {
+    let dir = test_support::TestDir::new();
+    let pid_file = std::path::absolute(dir.join("blocked-cli.pid")).unwrap();
+    let mut command = Command::new("sh");
+    command
+        .args([
+            "-c",
+            "printf '%s' $$ > \"$FIGLENS_TEST_CLI_PID\"; dd if=/dev/zero bs=1024 count=512 2>/dev/null; exec sleep 30",
+        ])
+        .env("FIGLENS_TEST_CLI_PID", &pid_file);
+    let started = Instant::now();
+    let error = run_cli_until(command, started + Duration::from_millis(400)).unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(
+        error.contains("timed out waiting for CLI process"),
+        "{error}"
+    );
+    assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    assert!(pid_file.exists(), "blocked-pipe CLI did not record its pid");
+    let pid = recorded_pid(&pid_file);
+    assert!(
+        !test_process_exists(pid),
+        "blocked-pipe CLI child {pid} remained after the deadline"
+    );
+    assert_no_fake_tools_called();
+}
+
 fn older_schema_workspaces_read_without_migrating_and_upgrade_keeping_their_data() {
     for schema in [9, 10] {
         let dir = test_support::TestDir::new();
@@ -2738,6 +4315,12 @@ fn main() {
         && worker == "__visual-worker"
     {
         std::process::exit(if visual_worker(dir, job) { 0 } else { 1 });
+    }
+    if args.get(1).map(String::as_str) == Some("__fake-mcp") {
+        #[cfg(debug_assertions)]
+        fake_mcp(args.get(2).map(String::as_str).unwrap_or(""))
+            .unwrap_or_else(|error| panic!("fake MCP child failed: {error}"));
+        return;
     }
     // `__child <mode>` from `start`, or `<model-dir>` alone as a configured profile runs it.
     if args.get(1).map(String::as_str) == Some("__child") {
@@ -2964,6 +4547,66 @@ fn main() {
         (
             "an_mcp_text_build_queues_and_runs_its_embed_on_the_model_lane",
             an_mcp_text_build_queues_and_runs_its_embed_on_the_model_lane,
+        ),
+        #[cfg(debug_assertions)]
+        (
+            "mcp_derived_model_jobs_are_gated_and_serialized",
+            mcp_derived_model_jobs_are_gated_and_serialized,
+        ),
+        #[cfg(debug_assertions)]
+        (
+            "mcp_find_gate_busy_retry_times_out_and_does_not_swallow_other_errors",
+            mcp_find_gate_busy_retry_times_out_and_does_not_swallow_other_errors,
+        ),
+        #[cfg(debug_assertions)]
+        (
+            "mcp_rpc_session_times_out_on_a_silent_child_and_reaps_it",
+            mcp_rpc_session_times_out_on_a_silent_child_and_reaps_it,
+        ),
+        #[cfg(debug_assertions)]
+        (
+            "mcp_rpc_session_times_out_on_a_blocked_write_and_reaps_the_child",
+            mcp_rpc_session_times_out_on_a_blocked_write_and_reaps_the_child,
+        ),
+        #[cfg(debug_assertions)]
+        (
+            "mcp_rpc_session_rejects_flooded_extra_error_replies_and_reaps_the_child",
+            mcp_rpc_session_rejects_flooded_extra_error_replies_and_reaps_the_child,
+        ),
+        #[cfg(debug_assertions)]
+        (
+            "mcp_rpc_session_rejects_a_late_reply_while_draining_eof",
+            mcp_rpc_session_rejects_a_late_reply_while_draining_eof,
+        ),
+        #[cfg(all(unix, debug_assertions))]
+        (
+            "mcp_rpc_session_bounds_drain_and_exit_when_the_child_refuses_to_exit",
+            mcp_rpc_session_bounds_drain_and_exit_when_the_child_refuses_to_exit,
+        ),
+        #[cfg(debug_assertions)]
+        (
+            "mcp_rpc_session_drop_clears_hold_and_orphan_and_reaps_on_panic",
+            mcp_rpc_session_drop_clears_hold_and_orphan_and_reaps_on_panic,
+        ),
+        #[cfg(all(unix, debug_assertions))]
+        (
+            "mcp_session_reader_thread_spawn_failure_cleans_up_child_and_hold",
+            mcp_session_reader_thread_spawn_failure_cleans_up_child_and_hold,
+        ),
+        #[cfg(all(unix, debug_assertions))]
+        (
+            "mcp_session_writer_thread_spawn_failure_cleans_up_child_and_hold",
+            mcp_session_writer_thread_spawn_failure_cleans_up_child_and_hold,
+        ),
+        #[cfg(all(unix, debug_assertions))]
+        (
+            "cli_preparation_times_out_on_a_silent_child_and_reaps_it",
+            cli_preparation_times_out_on_a_silent_child_and_reaps_it,
+        ),
+        #[cfg(all(unix, debug_assertions))]
+        (
+            "cli_preparation_drains_a_blocked_output_pipe_under_deadline_and_reaps_the_child",
+            cli_preparation_drains_a_blocked_output_pipe_under_deadline_and_reaps_the_child,
         ),
         (
             "index_embed_without_a_profile_is_mode_unavailable",

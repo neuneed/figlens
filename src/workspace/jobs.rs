@@ -180,10 +180,17 @@ struct Claim {
     _file: File,
 }
 
-/// Claims whose child could not be confirmed stopped, kept with that child and the build lock:
-/// unknown exit is never released, so nothing takes the job over, deletes what the child may
-/// still write or builds beside it. (The child holds its own workspace lock, so no reset runs.)
-static RETAINED: Mutex<Vec<(Child, Claim, Option<File>)>> = Mutex::new(Vec::new());
+/// Claims whose child could not be confirmed stopped, kept with that child, the build lock and
+/// any heavy permit it held: unknown exit is never released, so nothing takes the job over,
+/// deletes what the child may still write or builds beside it. (The child holds its own
+/// workspace lock, so no reset runs.)
+type RetainedWorker = (
+    Child,
+    Claim,
+    Option<File>,
+    Option<crate::heavy::HeavyPermit>,
+);
+static RETAINED: Mutex<Vec<RetainedWorker>> = Mutex::new(Vec::new());
 
 /// Claims taken when this process admitted a job, until its `run` starts: a run that fails
 /// before it can write (the workspace busy, say) drops its claim, so the queued job reads
@@ -910,18 +917,26 @@ fn abandon(
     job_id: &str,
     me: &str,
     attempt: i64,
-    (child, claim, build_lock): (Option<Child>, Claim, Option<File>),
+    (child, claim, build_lock, permit): (
+        Option<Child>,
+        Claim,
+        Option<File>,
+        Option<crate::heavy::HeavyPermit>,
+    ),
     e: Box<dyn Error>,
 ) -> Box<dyn Error> {
     if let Some(mut child) = child
         && !stop(&mut child)
     {
-        // Unknown exit: nothing is recorded or deleted, and the claim and build lock stay held.
-        if let Ok(mut kept) = RETAINED.lock() {
-            kept.push((child, claim, build_lock));
-        }
+        // Unknown exit: nothing is recorded or deleted, and the claim, build lock and heavy
+        // permit stay held while that child may still be running.
+        RETAINED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((child, claim, build_lock, permit));
         return e;
     }
+    // The child is confirmed exited before the permit below drops with this stack frame.
     let code = e
         .downcast_ref::<FigError>()
         .map_or("operation_failed", |f| kind_code(f.kind()));
@@ -947,6 +962,53 @@ const LAUNCH: &str = "FIGLENS_INDEX_LAUNCH";
 
 fn error_json(code: &str, message: impl std::fmt::Display) -> Json {
     json!({"code": code, "message": message.to_string()})
+}
+
+/// Longest a background job waits for the process-wide heavy-work permit.
+const HEAVY_WAIT: Duration = Duration::from_secs(600);
+
+/// Time source for the production heavy-slot wait; tests inject a controlled clock.
+trait HeavyClock {
+    fn now(&self) -> Instant;
+    fn wait(&self, duration: Duration);
+}
+
+struct SystemClock;
+
+impl HeavyClock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn wait(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
+/// Wait for the process-wide heavy-work permit before a background job starts its worker.
+/// Returns `None` once cancelled; past `HEAVY_WAIT` returns the retryable `workspace_busy`
+/// error instead of starting.
+fn wait_for_heavy_permit(
+    gate: &crate::heavy::HeavyGate,
+    mut cancelled: impl FnMut() -> Result<bool>,
+    clock: &dyn HeavyClock,
+) -> Result<Option<crate::heavy::HeavyPermit>> {
+    let started = clock.now();
+    loop {
+        if cancelled()? {
+            return Ok(None);
+        }
+        if clock.now().saturating_duration_since(started) >= HEAVY_WAIT {
+            return Err(fail(
+                ErrorKind::WorkspaceBusy,
+                "the job waited too long for the heavy-work slot; retry after other calls finish",
+            ));
+        }
+        if let Some(permit) = gate.try_acquire_background() {
+            return Ok(Some(permit));
+        }
+        clock.wait(Duration::from_millis(50));
+    }
 }
 
 /// Whether a cancel was requested in this process or in the job row.
@@ -1086,6 +1148,15 @@ pub(super) fn hold(stage: &str) {
     let _ = stage;
 }
 
+/// The error a panicking build records. It describes the failure only; whether cleanup can
+/// confirm the worker's exit is `abandon`'s outcome, not this message's claim.
+fn build_panicked() -> Box<dyn Error> {
+    fail(
+        ErrorKind::OperationFailed,
+        "the index worker build panicked",
+    )
+}
+
 /// Runs job `job_id`, which this process owns, to a terminal state, and returns its report.
 /// `cancel` stops it from this process; a `jobs cancel` from any process sets the row's flag,
 /// polled every `POLL`. A cancel kills the child, waits for it to exit, then records
@@ -1096,6 +1167,30 @@ pub fn run(
     job_id: &str,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(&Json),
+) -> Result<Json> {
+    run_gated(storage, ws_id, job_id, cancel, progress, None)
+}
+
+/// `run` with an optional process-wide heavy-work gate shared with the MCP interactive lane.
+pub fn run_gated(
+    storage: &Storage,
+    ws_id: &str,
+    job_id: &str,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&Json),
+    gate: Option<&crate::heavy::HeavyGate>,
+) -> Result<Json> {
+    run_gated_with_clock(storage, ws_id, job_id, cancel, progress, gate, &SystemClock)
+}
+
+fn run_gated_with_clock(
+    storage: &Storage,
+    ws_id: &str,
+    job_id: &str,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(&Json),
+    gate: Option<&crate::heavy::HeavyGate>,
+    clock: &dyn HeavyClock,
 ) -> Result<Json> {
     // First, so any early error or panic below drops it and the job reads interrupted.
     let pending = take_pending(job_id);
@@ -1150,8 +1245,9 @@ pub fn run(
         }
     };
     // Held here, not in `build`, so an error keeps it (and the workspace lock) until the child
-    // is stopped and reaped. Embed and visual jobs take turns on their own locks, so a text
-    // build never waits for a model job.
+    // is stopped and reaped. Embed and visual jobs queue on their own locks, but in MCP one
+    // process-wide heavy gate still runs them one at a time with text builds, so a rebuild waits
+    // for a running model job and vice versa.
     let lock_name = match lane.as_str() {
         "" => "build.lock".to_owned(),
         lane => format!("{lane}.lock"),
@@ -1164,32 +1260,59 @@ pub fn run(
                 job_id,
                 &me,
                 attempt,
-                (None, claim, None),
+                (None, claim, None, None),
                 e,
             ));
         }
     };
     let mut child = None;
-    let built = match build(
-        storage,
-        &mut ws,
-        &dir,
-        job_id,
-        &me,
-        attempt,
-        &build_lock,
-        cancel,
-        progress,
-        &mut child,
-    ) {
-        Ok(Some(built)) => built,
-        Ok(None) => {
+    let mut heavy_permit = None;
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        build(
+            storage,
+            &mut ws,
+            &dir,
+            job_id,
+            &me,
+            attempt,
+            &build_lock,
+            cancel,
+            progress,
+            &mut child,
+            gate,
+            &mut heavy_permit,
+            clock,
+        )
+    }));
+    let built = match outcome {
+        Ok(Ok(Some(built))) => {
+            // The worker exited before build returned; release the heavy permit before the
+            // publication transaction.
+            drop(heavy_permit.take());
+            built
+        }
+        Ok(Ok(None)) => {
+            drop(heavy_permit.take());
             claim.done();
             return report_job(&ws.conn, &dir, job_id)?.ok_or_else(|| unknown_job(job_id));
         }
-        Err(e) => {
-            let held = (child, claim, Some(build_lock));
+        Ok(Err(e)) => {
+            // Keep the permit with the child until abandon confirms its exit (or retains it).
+            let held = (child, claim, Some(build_lock), heavy_permit.take());
             return Err(abandon(&mut ws.conn, job_id, &me, attempt, held, e));
+        }
+        Err(_) => {
+            // A panic still goes through the same stop/reap path, so a spawned worker is never
+            // left running while the heavy permit is released.
+            let held = (child, claim, Some(build_lock), heavy_permit.take());
+            return Err(abandon(
+                &mut ws.conn,
+                job_id,
+                &me,
+                attempt,
+                held,
+                build_panicked(),
+            ));
         }
     };
     if !lane.is_empty() {
@@ -1221,7 +1344,7 @@ pub fn run(
                 job_id,
                 &me,
                 attempt,
-                (None, claim, None),
+                (None, claim, None, None),
                 e,
             )),
             Err(_) => {
@@ -1235,7 +1358,8 @@ pub fn run(
 /// Whether `job_id` is the first live queued job in admission order. `seq` is assigned under
 /// the submit transaction, at admission and again at takeover, so each owner's jobs are in the
 /// order it runs them and no two owners can wait on each other.
-/// Embed and visual jobs (`lane`) each queue apart from text builds, on their own lock.
+/// Embed and visual jobs (`lane`) queue apart from text builds on their own lock; MCP still
+/// serializes all of them on its process-wide heavy gate.
 fn my_turn(conn: &Connection, dir: &Path, job_id: &str, lane: &str) -> Result<bool> {
     let mut stmt = conn
         .prepare(
@@ -1341,6 +1465,9 @@ fn build(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(&Json),
     child: &mut Option<Child>,
+    gate: Option<&crate::heavy::HeavyGate>,
+    permit_slot: &mut Option<crate::heavy::HeavyPermit>,
+    clock: &dyn HeavyClock,
 ) -> Result<Option<Json>> {
     let (kind, profile_id): (String, Option<String>) = ws
         .conn
@@ -1405,6 +1532,22 @@ fn build(
             "the job's source is no longer inside the visible roots",
         ));
     }
+    // One heavy decode at a time process-wide: wait for the interactive lane's warm Tree to
+    // drop and for any active call to release the permit, polling cancel so jobs/status and
+    // cancel stay responsive. Kept in the caller's slot so an abnormal worker cleanup holds it
+    // until the child is confirmed exited.
+    *permit_slot = match gate {
+        Some(gate) => {
+            match wait_for_heavy_permit(gate, || cancelled(&ws.conn, job_id, cancel), clock)? {
+                Some(permit) => Some(permit),
+                None => {
+                    finish(&ws.conn, job_id, me, attempt, "cancelled", None)?;
+                    return Ok(None);
+                }
+            }
+        }
+        None => None,
+    };
     // The model a worker runs, checked unchanged first; `None` once a cancel stopped the check.
     // A hash-only visual job renders in this executable's worker and checks no model.
     let polled = || cancelled(&ws.conn, job_id, cancel);
@@ -1427,7 +1570,15 @@ fn build(
         drop_building(&mut ws.conn, job_id, me, attempt)?;
         return Ok(None);
     };
+    #[cfg(debug_assertions)]
+    if std::env::var_os("FIGLENS_TEST_PANIC_BEFORE_SPAWN").is_some() {
+        panic!("test-injected panic before spawning the index worker");
+    }
     let running = child.insert(spawn(dir, job_id, me, attempt, model.as_deref(), worker)?);
+    #[cfg(debug_assertions)]
+    if std::env::var_os("FIGLENS_TEST_PANIC_AFTER_SPAWN").is_some() {
+        panic!("test-injected panic after spawning the index worker");
+    }
     let (reader, eof) = output(running);
     let mut last = Json::Null;
     let status = wait_worker(child, &eof, || {

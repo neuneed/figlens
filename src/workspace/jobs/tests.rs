@@ -1,6 +1,7 @@
 use super::*;
 use crate::test_support::TestDir;
 use crate::workspace::{PrepareOptions, prepare, resolve};
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 
@@ -318,7 +319,7 @@ fn a_failed_run_reaps_its_child_before_it_records_and_cleans_up() {
         &job_id,
         "me",
         1,
-        (Some(child), held, None),
+        (Some(child), held, None, None),
         "spawn failed".into(),
     );
     assert_eq!(error.to_string(), "spawn failed");
@@ -341,6 +342,289 @@ fn a_failed_run_reaps_its_child_before_it_records_and_cleans_up() {
     assert!(!claim_path(&dir, &job_id, 1).exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn an_unconfirmed_worker_exit_retains_its_heavy_permit_with_the_child() {
+    // Run the exit-unconfirmed simulation in a dedicated test process. Ignoring SIGCHLD makes
+    // its direct children auto-reap: `abandon`'s stop sends SIGKILL while the child is alive,
+    // its `Child::wait` then gets ECHILD, and the guard never signals a reaped pid.
+    if std::env::var_os("FIGLENS_TEST_UNCONFIRMED_EXIT_HELPER").is_none() {
+        let d = TestDir::new();
+        let log = d.join("unconfirmed-exit-helper.log");
+        let stdout = std::fs::File::create(&log).unwrap();
+        let stderr = stdout.try_clone().unwrap();
+        let name = std::thread::current()
+            .name()
+            .expect("the test runs on a named libtest thread")
+            .to_owned();
+        let mut helper = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env("FIGLENS_TEST_UNCONFIRMED_EXIT_HELPER", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::from(stderr))
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            match helper.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        let _ = helper.kill();
+                        let kill_deadline = Instant::now() + Duration::from_secs(1);
+                        loop {
+                            match helper.try_wait() {
+                                Ok(Some(_)) | Err(_) => break,
+                                Ok(None) => {
+                                    let remaining =
+                                        kill_deadline.saturating_duration_since(Instant::now());
+                                    if remaining.is_zero() {
+                                        break;
+                                    }
+                                    std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                                }
+                            }
+                        }
+                        panic!("unconfirmed-exit helper timed out");
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                }
+                Err(error) => panic!("cannot wait for unconfirmed-exit helper: {error}"),
+            }
+        };
+        assert!(
+            status.success(),
+            "unconfirmed-exit helper failed ({status}): {}",
+            std::fs::read_to_string(&log).unwrap_or_default()
+        );
+        return;
+    }
+
+    // SAFETY: plain signal disposition for this isolated helper test process; no handler is
+    // installed and the helper exits immediately after the scenario.
+    let previous = unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+    assert_ne!(previous, libc::SIG_ERR, "could not ignore SIGCHLD");
+    let d = TestDir::new();
+    let (_, _, dir) = workspace(&d, 1);
+    let mut conn = connection(&dir);
+    let job_id = job(&conn, &sources(&conn)[0], "0:0", "running", "me", 1);
+    let held = claim(&dir, &job_id, 1).unwrap();
+    let gate = crate::heavy::HeavyGate::new();
+    let permit = gate.try_acquire_interactive().expect("free");
+    let child = Command::new("sleep")
+        .arg("30")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id() as i32;
+    // The sleep child is alive here; SIGCHLD ignoring only auto-reaps it after exit, so
+    // `abandon` sends its own SIGKILL before the kernel reaps the child and `wait` gets ECHILD.
+    // SAFETY: null-signal existence probe, no signal is delivered.
+    assert_eq!(
+        unsafe { libc::kill(pid, 0) },
+        0,
+        "sleep child did not start"
+    );
+    let error = abandon(
+        &mut conn,
+        &job_id,
+        "me",
+        1,
+        (Some(child), held, None, Some(permit)),
+        build_panicked(),
+    );
+    assert_eq!(error.to_string(), "the index worker build panicked");
+    let text = error.to_string();
+    assert!(
+        !text.contains("reaped") && !text.contains("stopped"),
+        "unconfirmed exit reported cleanup: {text}"
+    );
+    // The retained child keeps the permit and claim held; nothing is recorded or released.
+    assert!(gate.try_acquire_interactive().is_none());
+    assert_eq!(state(&conn, &job_id), "running");
+    assert!(claim_path(&dir, &job_id, 1).exists());
+    let retained = RETAINED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .pop()
+        .expect("retained tuple");
+    drop(retained);
+    assert!(gate.try_acquire_interactive().is_some());
+}
+
+/// A controlled clock for the production heavy-slot wait: each sleep runs `on_wait` instead
+/// of sleeping, so tests set the time and release or cancel the gate deterministically.
+struct FakeClock<'a> {
+    now: &'a Cell<Instant>,
+    on_wait: &'a dyn Fn(),
+}
+
+impl HeavyClock for FakeClock<'_> {
+    fn now(&self) -> Instant {
+        self.now.get()
+    }
+
+    fn wait(&self, _duration: Duration) {
+        (self.on_wait)();
+    }
+}
+
+/// A queued embed job with no configured profile: once the heavy slot is granted it fails at
+/// the model check before any worker can spawn, so wait decisions are observable in isolation.
+fn queued_embed_without_profile(storage: &Storage, select: &Select, dir: &Path) -> String {
+    let job_id = queued(storage, select, "0:0");
+    connection(dir)
+        .execute(
+            "UPDATE jobs SET kind = 'embed', profile_id = 'missing-profile' WHERE job_id = ?1",
+            [&job_id],
+        )
+        .unwrap();
+    job_id
+}
+
+#[test]
+fn a_background_job_at_the_heavy_deadline_times_out_before_spawning_a_worker() {
+    let d = TestDir::new();
+    let (storage, select, dir) = workspace(&d, 1);
+    let job_id = queued_embed_without_profile(&storage, &select, &dir);
+    let gate = crate::heavy::HeavyGate::new();
+    let held = RefCell::new(Some(gate.try_acquire_interactive().expect("free")));
+    let start = Instant::now();
+    let now = Cell::new(start);
+    let waits = Cell::new(0);
+    let on_wait = || {
+        waits.set(waits.get() + 1);
+        now.set(start + HEAVY_WAIT);
+        drop(held.borrow_mut().take());
+    };
+    let clock = FakeClock {
+        now: &now,
+        on_wait: &on_wait,
+    };
+    let ws_id = select.id().unwrap();
+    let error = run_gated_with_clock(
+        &storage,
+        &ws_id,
+        &job_id,
+        &AtomicBool::new(false),
+        &mut |_| {},
+        Some(&gate),
+        &clock,
+    )
+    .unwrap_err();
+    let error = error.downcast::<FigError>().expect("typed error");
+    assert_eq!(error.kind(), ErrorKind::WorkspaceBusy);
+    assert_eq!(waits.get(), 1, "the first attempt must fail before waiting");
+    let conn = connection(&dir);
+    assert_eq!(state(&conn, &job_id), "failed");
+    let report = report_job(&conn, &dir, &job_id).unwrap().unwrap();
+    assert_eq!(report["error"]["code"], "workspace_busy", "{report}");
+    assert!(!claim_path(&dir, &job_id, 1).exists());
+    assert!(
+        !worker_path(&dir, &job_id, 1).exists(),
+        "a worker was spawned"
+    );
+    let permit = gate
+        .try_acquire_background()
+        .expect("the timed-out job must not hold the permit");
+    drop(permit);
+}
+
+#[test]
+fn a_background_job_before_the_heavy_deadline_takes_the_permit() {
+    let d = TestDir::new();
+    let (storage, select, dir) = workspace(&d, 1);
+    let job_id = queued_embed_without_profile(&storage, &select, &dir);
+    let gate = crate::heavy::HeavyGate::new();
+    let held = RefCell::new(Some(gate.try_acquire_interactive().expect("free")));
+    let start = Instant::now();
+    let now = Cell::new(start);
+    let waits = Cell::new(0);
+    let on_wait = || {
+        waits.set(waits.get() + 1);
+        now.set(start + HEAVY_WAIT - Duration::from_millis(1));
+        drop(held.borrow_mut().take());
+    };
+    let clock = FakeClock {
+        now: &now,
+        on_wait: &on_wait,
+    };
+    let ws_id = select.id().unwrap();
+    let error = run_gated_with_clock(
+        &storage,
+        &ws_id,
+        &job_id,
+        &AtomicBool::new(false),
+        &mut |_| {},
+        Some(&gate),
+        &clock,
+    )
+    .unwrap_err();
+    let error = error.downcast::<FigError>().expect("typed error");
+    assert_eq!(error.kind(), ErrorKind::OperationFailed);
+    assert!(
+        error
+            .to_string()
+            .contains("configured model profile changed"),
+        "{error}"
+    );
+    assert_eq!(waits.get(), 1);
+    let conn = connection(&dir);
+    let report = report_job(&conn, &dir, &job_id).unwrap().unwrap();
+    assert_eq!(report["error"]["code"], "operation_failed", "{report}");
+    assert!(
+        !worker_path(&dir, &job_id, 1).exists(),
+        "a worker was spawned"
+    );
+    let permit = gate.try_acquire_background().expect("permit released");
+    drop(permit);
+}
+
+#[test]
+fn a_waiting_background_job_checks_cancel_before_granting_or_timing_out() {
+    let d = TestDir::new();
+    let (storage, select, dir) = workspace(&d, 1);
+    let job_id = queued(&storage, &select, "0:0");
+    let gate = crate::heavy::HeavyGate::new();
+    let held = RefCell::new(Some(gate.try_acquire_interactive().expect("free")));
+    let start = Instant::now();
+    let now = Cell::new(start);
+    let waits = Cell::new(0);
+    let cancel = AtomicBool::new(false);
+    let on_wait = || {
+        waits.set(waits.get() + 1);
+        now.set(start + HEAVY_WAIT);
+        cancel.store(true, Ordering::SeqCst);
+        drop(held.borrow_mut().take());
+    };
+    let clock = FakeClock {
+        now: &now,
+        on_wait: &on_wait,
+    };
+    let ws_id = select.id().unwrap();
+    let report = run_gated_with_clock(
+        &storage,
+        &ws_id,
+        &job_id,
+        &cancel,
+        &mut |_| {},
+        Some(&gate),
+        &clock,
+    )
+    .unwrap();
+    assert_eq!(report["state"], "cancelled", "{report}");
+    assert_eq!(waits.get(), 1);
+    assert!(!claim_path(&dir, &job_id, 1).exists());
+    assert!(
+        !worker_path(&dir, &job_id, 1).exists(),
+        "a worker was spawned"
+    );
+    let permit = gate.try_acquire_background().expect("permit released");
+    drop(permit);
+}
+
 #[test]
 fn a_run_that_cannot_record_its_end_reads_interrupted_and_retries_while_its_owner_lives() {
     let d = TestDir::new();
@@ -357,7 +641,7 @@ fn a_run_that_cannot_record_its_end_reads_interrupted_and_retries_while_its_owne
         &job_id,
         &me,
         1,
-        (None, held, None),
+        (None, held, None, None),
         "lost".into(),
     );
     drop(read_only);

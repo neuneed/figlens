@@ -433,7 +433,7 @@ pub const TOOLS: &[(&str, &str, &[Param])] = &[
     ),
     (
         "bundle",
-        "Write a design bundle zip for one node or exact instance sublayer: nodes, variables, assets, reference render, context.md. When the user requests related component states, pass states=true to include their explicit variants and evidence gaps.",
+        "Write a design bundle zip for one node or exact instance sublayer: nodes, variables, assets, reference render, context.md. Assets and renders are staged sequentially in a private temp directory removed after writing; source images total at most 33,554,432 decoded pixels per bundle and 2x composites are limited to 33,554,432 pixels each (pure SVG assets are not raster-bounded); a failed composite becomes a missing asset, while an oversized reference fails the bundle. When the user requests related component states, pass states=true to include their explicit variants and evidence gaps.",
         &[
             FILE,
             NODE,
@@ -514,7 +514,7 @@ pub const TOOLS: &[(&str, &str, &[Param])] = &[
     ),
     (
         "export",
-        "Export a node to SVG, PNG, JPG, WebP or AVIF. Create the output directory first. Returns metadata and, for raster formats, an inline image. PNG suits inline references: up to 4,194,304 pixels it is losslessly optimized with exact decoded RGBA, keeping original encoded bytes unless smaller; larger PNGs keep regular encoding. For website assets, follow the target project's existing image pipeline; otherwise start with WebP for bitmaps, sized for display dimensions and DPR using scale/maxSize and quality/maxKb. SVG embeds original images and can be large; keep it for vector artwork. When inlining or optimizing SVG, keep its root transform and unique ids (SVGO: prefixIds, not cleanupIds). The export covers what the node draws; bounds: layout exports the layout box, and warnings report when the two differ, any known skipped or approximated rendering in the subtree, as bundle warnings do, and images or components the file lacks. scale, quality and maxSize affect raster formats only; maxSize defaults to 1600. Check returned dimensions/bytes and isError; read content on failure.",
+        "Export a node to SVG, PNG, JPG, WebP or AVIF. Create the output directory first. Returns metadata and, for raster formats, an inline image. Raster output after scale/maxSize and each prepared source image are limited to 33,554,432 pixels, with source images totaling that per export; pure SVG is not raster-bounded; over-budget rasters fail with sizing advice, and unknown or zero-sized source images fail explicitly. PNG suits inline references: up to 4,194,304 pixels it is losslessly optimized with exact decoded RGBA, keeping original encoded bytes unless smaller; larger PNGs keep regular encoding. For website assets, follow the target project's existing image pipeline; otherwise start with WebP for bitmaps, sized for display dimensions and DPR using scale/maxSize and quality/maxKb. SVG embeds original images and can be large; keep it for vector artwork. When inlining or optimizing SVG, keep its root transform and unique ids (SVGO: prefixIds, not cleanupIds). The export covers what the node draws; bounds: layout exports the layout box, and warnings report when the two differ, any known skipped or approximated rendering in the subtree, as bundle warnings do, and images or components the file lacks. scale, quality and maxSize affect raster formats only; maxSize defaults to 1600. Check returned dimensions/bytes and isError; read content on failure.",
         &[
             FILE,
             NODE,
@@ -530,7 +530,12 @@ pub const TOOLS: &[(&str, &str, &[Param])] = &[
                 false,
                 "render (default): what the node draws, shadows, outside strokes and overflowing children included, as Figma's Export panel; layout: the node's own box (absoluteBoundingBox), cutting off what is drawn past it",
             ),
-            ("scale", "number", false, "default 1"),
+            (
+                "scale",
+                "number",
+                false,
+                "default 1; scaled raster output is limited to 33,554,432 pixels",
+            ),
             ("quality", "integer", false, "1-100, default 80"),
             (
                 "maxKb",
@@ -542,7 +547,7 @@ pub const TOOLS: &[(&str, &str, &[Param])] = &[
                 "maxSize",
                 "integer",
                 false,
-                "longest side in pixels, default 1600; 0 keeps the scaled size",
+                "longest side in pixels, default 1600; 0 keeps the scaled size; the result is still limited to 33,554,432 pixels",
             ),
             (
                 "matchDir",
@@ -1690,7 +1695,7 @@ impl Failure {
             ),
             ErrorKind::WorkspaceBusy => (
                 "workspace_busy",
-                "Another figlens process is using this workspace; retry after it finishes, without killing it.",
+                "Another figlens process, or a same-process background index/model job or earlier call, is busy; retry after it finishes (poll jobs status for a background job), without killing it. For a quota, limit or other refusal, follow recovery or the error message instead of retrying.",
             ),
             ErrorKind::IndexIncompatible => (
                 "index_incompatible",

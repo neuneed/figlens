@@ -1920,7 +1920,8 @@ pub struct Runs {
     pub storage: figlens::workspace::Storage,
     pub workspace_id: String,
     pub jobs: Vec<String>,
-    /// Model (embed and visual) jobs, run apart from text builds so none waits behind one.
+    /// Model (embed and visual) jobs, queued apart from text builds; in one MCP process both
+    /// still share its heavy-work gate.
     pub model: bool,
 }
 

@@ -268,6 +268,63 @@ fn diagnostics_report_only_active_paint_fallbacks() {
 }
 
 #[test]
+fn embedded_image_checks_reject_unknown_dimensions_and_cumulative_budget() {
+    let header = |width: u32, height: u32| {
+        let mut png = vec![
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+        ];
+        png.extend_from_slice(&width.to_be_bytes());
+        png.extend_from_slice(&height.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        png
+    };
+    let err = check_embedded_image("unknown", b"not an image").unwrap_err();
+    assert!(
+        err.contains("unrecognized") || err.contains("dimensions"),
+        "{err}"
+    );
+    assert!(check_embedded_image("empty", &[]).is_err());
+    assert!(check_embedded_image("zero", &header(0, 10)).is_err());
+    assert!(check_embedded_image("zero-height", &header(10, 0)).is_err());
+    assert_eq!(
+        check_embedded_image("exact", &header(8192, 4096)).unwrap(),
+        MAX_RENDER_PIXELS
+    );
+    let err = check_embedded_image("over", &header(8192, 4097)).unwrap_err();
+    assert!(err.contains("render budget"), "{err}");
+
+    // Each image is under the single-image budget, but together they exceed the cumulative one.
+    let half = header(4096, 4097);
+    assert!(check_embedded_image("one", &half).is_ok());
+    assert!(check_embedded_images(&HashMap::from([("one".into(), half.clone())])).is_ok());
+    let err = check_embedded_images(&HashMap::from([
+        ("one".into(), half.clone()),
+        ("two".into(), half),
+    ]))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("total") && err.contains("render budget"),
+        "{err}"
+    );
+
+    // Exactly the budget is accepted, and ordinary small images still pass.
+    let max = header(4096, 4096);
+    assert!(
+        check_embedded_images(&HashMap::from([
+            ("a".into(), max.clone()),
+            ("b".into(), max),
+        ]))
+        .is_ok()
+    );
+    let small = crate::render::png(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2" fill="red"/></svg>"#,
+    )
+    .unwrap();
+    assert!(check_embedded_images(&HashMap::from([("small".into(), small)])).is_ok());
+}
+
+#[test]
 fn preparation_selects_an_expanded_sublayer_and_only_loads_its_images() {
     use kiwi_schema::Value;
     use std::io::Write;
@@ -323,13 +380,17 @@ fn preparation_selects_an_expanded_sublayer_and_only_loads_its_images() {
     let dir = crate::test_support::TestDir::new();
     let path = dir.join("input.fig");
     let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+    let png = crate::render::png(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2" fill="red"/></svg>"#,
+    )
+    .unwrap();
     for hash in ["present", "unused"] {
         zip.start_file(
             format!("images/{hash}"),
             zip::write::SimpleFileOptions::default(),
         )
         .unwrap();
-        zip.write_all(hash.as_bytes()).unwrap();
+        zip.write_all(&png).unwrap();
     }
     zip.finish().unwrap();
     let snapshot = std::fs::read(&path).unwrap();
@@ -337,10 +398,7 @@ fn preparation_selects_an_expanded_sublayer_and_only_loads_its_images() {
     let prepared = Prepared::new(&tree, &path, "I1:1;2:2").unwrap();
     assert_eq!(prepared.node()["id"], "I1:1;2:2");
     assert!(prepared.node()["_r"].is_object());
-    assert_eq!(
-        prepared.images,
-        HashMap::from([("present".into(), b"present".to_vec())])
-    );
+    assert_eq!(prepared.images, HashMap::from([("present".into(), png)]));
     assert_eq!(staged.document, prepared.document);
     assert_eq!(staged.images, prepared.images);
     // A later source replacement must not change a generation's staged image paints.

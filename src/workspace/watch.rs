@@ -1521,7 +1521,8 @@ enum Done {
 /// their end; a job another process already runs is awaited, never run or cancelled. A source
 /// counts as verified only when every job ended `succeeded`. A published scope whose model
 /// layer is missing gets an embed job this runner owns, and one whose earlier generation had a
-/// visual layer a visual job, sent to `models` so the next save never waits for the model.
+/// visual layer a visual job, sent to `models` on the runner's own thread so the next watch save
+/// never waits for the model.
 fn refresh(
     storage: &Storage,
     ws_id: &str,

@@ -77,13 +77,13 @@ fn stages() {
             "prompt" => "prompt",
             _ => "metadata",
         };
-        files.push(File_ {
-            path: path.into(),
+        files.push(File_::from_bytes(
+            path.into(),
             bytes,
             role,
-            media: "application/octet-stream",
-            node: None,
-        });
+            "application/octet-stream",
+            None,
+        ));
     }
     stage("packExistingEntries", &mut rows, || {
         pack(

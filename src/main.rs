@@ -164,6 +164,13 @@ usage:
   figlens bundle <file.fig> <node> <out.zip> [--states] [--hash-source]
                                              write a design bundle for a frame: nodes, variables,
                                              image/SVG assets, reference render and context.md, in one zip;
+                                             assets and renders stage sequentially in a private temp
+                                             directory removed after writing; source images total at most
+                                             33,554,432 decoded pixels per bundle, and 2x composites
+                                             and the 1x reference are limited to 33,554,432 pixels each
+                                             (pure SVG assets are not raster-bounded); an over-budget
+                                             composite becomes a missing asset, an over-budget reference
+                                             fails the bundle; choose a smaller node or narrower scope;
                                              prints {nodeId,path,warnings}
   figlens bundle ... --file-key KEY --name N   set the manifest's file key and frame name;
                                              --states adds related variants and evidence gaps to the bundle;
@@ -180,6 +187,11 @@ usage:
           [--max-kb N] [--max-size N] [--match-dir DIR] [--hide ID[,ID...]]
                                             render a node to out.png|jpg|webp|avif|svg (default 1x,
                                              quality 80); SVG keeps vectors, scale/quality do not apply;
+                                             raster output (after --scale/--max-size) and each prepared
+                                             source image are limited to 33,554,432 pixels, with source
+                                             images totaling that per export; pure SVG is not raster-bounded;
+                                             over-budget rasters fail with sizing advice, and unknown or
+                                             zero-sized source images fail explicitly;
                                              PNGs up to 4,194,304 pixels are losslessly optimized;
                                              keeps original encoding unless smaller; larger PNGs unchanged;
                                              --max-kb lowers lossy quality until it fits;
@@ -264,6 +276,11 @@ usage:
                                              models, changes, watch and freshness as MCP tools; raster export returns an inline image;
                                              with --root, files and outputs must be under one of the folders;
                                              a custom index storage must be under a --storage-root;
+                                             one process-wide heavy-work gate serializes interactive
+                                             decoding with background index/model jobs; interactive waits
+                                             use FIGLENS_HEAVY_WAIT_MS (default 30000 ms; invalid values
+                                             use it), returning retryable workspace_busy on timeout or
+                                             cancelled;
                                              inside a Herdr terminal (HC_TERMINAL_ID) it, like the CLI's
                                              node-reading commands, records in the state folder's activity/
                                              what each call read (its own node, the design's saved version, a
