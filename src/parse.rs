@@ -245,53 +245,80 @@ pub struct NodeEntry<'a> {
     /// `sessionID` and `localID`; `None` also for Figma's `u32::MAX:u32::MAX`, as in `guid_key`.
     pub guid: Option<(u32, u32)>,
     pub parent: Option<(u32, u32)>,
+    /// The order among the children of `parent`; empty when the file has none.
+    pub position: Box<str>,
     pub node_type: Option<&'a str>,
     /// The published key of a component, style or variable.
     pub key: Option<Box<str>>,
+    /// The record has a field of `FILE_WIDE`.
+    pub file_wide: bool,
+}
+
+/// Fields that a reader of one node collects from every node of the file: a style is found by its
+/// key, and dev statuses and annotation categories are lists in other nodes.
+pub(crate) const FILE_WIDE: [&str; 3] = ["styleType", "handoffStatusMap", "annotationCategories"];
+
+/// Where the nodes and the blobs of a message are. A record without an id is not in `nodes`: no
+/// lookup can reach it, and a small crafted file can hold millions of them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NodeIndex<'a> {
+    pub nodes: Vec<NodeEntry<'a>>,
+    /// The bytes of each entry of `blobs`, by its position in the message's list.
+    pub blobs: Vec<Range<usize>>,
+    pub(crate) node_type_id: i32,
+    pub(crate) blob_type_id: i32,
 }
 
 /// Walks the message once under the budgets of [`message`] and accepts the same input, but keeps
-/// the position and the links of each node instead of building a value.
+/// the position and the links of each node, and the position of each blob, instead of building a value.
 pub(crate) fn node_index<'a>(
     schema: &'a Schema,
     root: i32,
     bytes: &[u8],
     limits: Limits,
-) -> Result<Vec<NodeEntry<'a>>, FigError> {
-    let mut nodes = Vec::new();
+) -> Result<NodeIndex<'a>, FigError> {
+    let mut index = NodeIndex::default();
     if !has_fields(schema, root) {
-        return message(schema, root, bytes, limits).map(|()| nodes);
+        return message(schema, root, bytes, limits).map(|()| index);
     }
     let mut budget = Budget::new(limits.items, "decoded items");
     let bb = &mut ByteBuffer::new(bytes);
     enter(1, limits, &mut budget)?;
     each_field(schema, root, bb, &mut budget, |field, bb, budget| {
         let depth = child_depth(1, limits)?;
-        if field.name != "nodeChanges" {
-            return field_value(schema, field, bb, depth, limits, budget);
-        }
         // A repeated field replaces the one before it, as in the decoder.
-        nodes.clear();
+        let blobs = field.name == "blobs";
+        match field.name.as_str() {
+            "nodeChanges" => index.nodes.clear(),
+            "blobs" => index.blobs.clear(),
+            _ => return field_value(schema, field, bb, depth, limits, budget),
+        }
         if !field.is_array || !has_fields(schema, field.type_id) {
             return field_value(schema, field, bb, depth, limits, budget);
+        }
+        match blobs {
+            true => index.blob_type_id = field.type_id,
+            false => index.node_type_id = field.type_id,
         }
         enter(depth, limits, budget)?;
         let len = bb.read_var_uint().map_err(invalid_message)? as usize;
         budget.check(len)?;
         for _ in 0..len {
             let depth = child_depth(depth, limits)?;
-            nodes.push(node_entry(
-                schema,
-                field.type_id,
-                bb,
-                depth,
-                limits,
-                budget,
-            )?);
+            if blobs {
+                let start = bb.index();
+                value(schema, field.type_id, bb, depth, limits, budget)?;
+                index.blobs.push(start..bb.index());
+                continue;
+            }
+            let entry = node_entry(schema, field.type_id, bb, depth, limits, budget)?;
+            if entry.guid.is_some() {
+                index.nodes.push(entry);
+            }
         }
         Ok(())
     })?;
-    Ok(nodes)
+    Ok(index)
 }
 
 fn node_entry<'a>(
@@ -308,8 +335,10 @@ fn node_entry<'a>(
         bytes: start..start,
         guid: None,
         parent: None,
+        position: Box::default(),
         node_type: None,
         key: None,
+        file_wide: false,
     };
     each_field(schema, type_id, bb, budget, |field, bb, budget| {
         let at = bb.index();
@@ -321,6 +350,7 @@ fn node_entry<'a>(
             limits,
             budget,
         )?;
+        entry.file_wide |= FILE_WIDE.contains(&field.name.as_str());
         if !matches!(field.name.as_str(), "guid" | "parentIndex" | "type" | "key") {
             return Ok(());
         }
@@ -334,7 +364,9 @@ fn node_entry<'a>(
         match field.name.as_str() {
             "guid" => entry.guid = value.as_ref().and_then(guid),
             "parentIndex" => {
-                entry.parent = value.as_ref().and_then(|v| v.get("guid")).and_then(guid);
+                let get = |name| value.as_ref().and_then(|v| v.get(name));
+                entry.parent = get("guid").and_then(guid);
+                entry.position = get("position").map_or("", |p| p.as_string()).into();
             }
             "type" => {
                 entry.node_type = match value {
@@ -605,9 +637,8 @@ mod tests {
             1, 1, 0xac, 2, 2, 0, 1, b'!', 0, 3, 7, 4, b'k', 0, 5, b'n', 0, 0,
         ]);
         let second = bytes.len();
-        bytes.push(0); // no fields
-        let third = bytes.len();
-        // The guid that Figma writes for "none".
+        // Two records without an id: no fields, and the guid that Figma writes for "none".
+        bytes.push(0);
         bytes.extend([1, 255, 255, 255, 255, 15, 255, 255, 255, 255, 15, 0]);
         let end = bytes.len();
         bytes.push(0);
@@ -620,23 +651,22 @@ mod tests {
             bytes,
             guid: None,
             parent: None,
+            position: Box::default(),
             node_type: None,
             key: None,
+            file_wide: false,
         };
-        let nodes = node_index(&schema, 0, &bytes, limits).unwrap();
+        let nodes = node_index(&schema, 0, &bytes, limits).unwrap().nodes;
         assert_eq!(
             nodes,
-            [
-                NodeEntry {
-                    guid: Some((1, 300)),
-                    parent: Some((0, 1)),
-                    node_type: Some("FRAME"),
-                    key: Some("k".into()),
-                    ..entry(first..second)
-                },
-                entry(second..third),
-                entry(third..end),
-            ]
+            [NodeEntry {
+                guid: Some((1, 300)),
+                parent: Some((0, 1)),
+                position: "!".into(),
+                node_type: Some("FRAME"),
+                key: Some("k".into()),
+                ..entry(first..second)
+            }]
         );
 
         // The same limit, the same truncation and the same error as the preflight.
@@ -659,9 +689,13 @@ mod tests {
         same(&[2, 5], Limits { depth: 6, items: 3 });
 
         // A repeated `nodeChanges` replaces the first one, as in the decoder.
-        bytes.splice(end.., [2, 1, 0, 0]);
-        let nodes = node_index(&schema, 0, &bytes, limits).unwrap();
-        assert_eq!(nodes, [entry(end + 2..end + 3)]);
+        bytes.splice(end.., [2, 1, 1, 0, 5, 0, 0]);
+        let nodes = node_index(&schema, 0, &bytes, limits).unwrap().nodes;
+        let only = NodeEntry {
+            guid: Some((0, 5)),
+            ..entry(end + 2..end + 6)
+        };
+        assert_eq!(nodes, [only]);
         let decoded = Value::decode(&schema, 0, &bytes).unwrap();
         assert_eq!(decoded.get("nodeChanges").unwrap().len(), 1);
     }
@@ -673,7 +707,7 @@ mod tests {
             let index = node_index(schema, 0, &bytes, VALUES).map_err(|e| e.to_string());
             let preflight = message(schema, 0, &bytes, VALUES).map_err(|e| e.to_string());
             assert_eq!(index.as_ref().map(drop), preflight.as_ref().map(drop));
-            let entry = index.ok()?.pop()?;
+            let entry = index.ok()?.nodes.pop()?;
             let decoded = Value::decode(schema, 0, &bytes).unwrap();
             let Some(Value::Array(nodes)) = decoded.get("nodeChanges") else {
                 panic!("no nodeChanges");
@@ -693,21 +727,25 @@ mod tests {
             Some((Some((3, 4)), None, None, Some("b".into())))
         );
         // The enum has no value 8.
-        assert_eq!(check(&schema, &[3, 8]), None);
+        assert_eq!(check(&schema, &[1, 1, 2, 3, 8]), None);
 
         // The same names with other types: the preflight accepts them, so the index does too.
         let mut odd = node_schema();
         for field in &mut odd.defs[1].fields {
             match field.name.as_str() {
-                "guid" | "parentIndex" | "type" => field.type_id = TYPE_BYTE,
+                "parentIndex" | "type" => field.type_id = TYPE_BYTE,
                 "key" => field.is_array = true,
                 _ => {}
             }
         }
         assert_eq!(
-            check(&odd, &[1, 200, 2, 200, 3, 200, 4, 1, b'k', 0]),
-            Some((None, None, None, None))
+            check(&odd, &[1, 1, 2, 2, 200, 3, 200, 4, 1, b'k', 0]),
+            Some((Some((1, 2)), None, None, None))
         );
+        // Without a guid of the right type the record has no id.
+        odd.defs[1].fields[0].type_id = TYPE_BYTE;
+        let index = node_index(&odd, 0, &[2, 1, 1, 200, 0, 0], VALUES).unwrap();
+        assert!(index.nodes.is_empty());
         // A node that is a struct: its fields are checked against the budget before they are read.
         let mut odd = node_schema();
         odd.defs[1].kind = DefKind::Struct;
@@ -727,16 +765,67 @@ mod tests {
         odd.defs[0].fields[1].is_array = false;
         let one = [2, 1, 1, 2, 0, 0];
         assert!(message(&odd, 0, &one, VALUES).is_ok());
-        assert!(node_index(&odd, 0, &one, VALUES).unwrap().is_empty());
+        assert!(node_index(&odd, 0, &one, VALUES).unwrap().nodes.is_empty());
         // `nodeChanges` that hold no nodes, and a message that is an enum.
         let mut odd = node_schema();
         odd.defs[0].fields[1].type_id = 4;
         assert!(
             node_index(&odd, 0, &[2, 1, 7, 0], VALUES)
                 .unwrap()
+                .nodes
                 .is_empty()
         );
-        assert!(node_index(&odd, 4, &[7], VALUES).unwrap().is_empty());
+        assert!(node_index(&odd, 4, &[7], VALUES).unwrap().nodes.is_empty());
         assert!(node_index(&odd, 4, &[8], VALUES).is_err());
+    }
+
+    #[test]
+    fn node_index_finds_blobs_and_file_wide_fields() {
+        let mut schema = node_schema();
+        schema.defs[0].fields[0] = Field {
+            value: 1,
+            ..field("blobs", 5, true)
+        };
+        schema.defs[1].fields[4].name = "styleType".into();
+        schema.defs.push(Def::new(
+            "Blob".into(),
+            DefKind::Struct,
+            vec![field("bytes", TYPE_BYTE, true)],
+        ));
+        // Two blobs, [8, 9] and [], and two nodes: one with only a guid and one with a style type.
+        let bytes = [
+            1, 2, 2, 8, 9, 0, 2, 2, 1, 0, 5, 0, 1, 0, 6, 5, b's', 0, 0, 0,
+        ];
+        let index = node_index(&schema, 0, &bytes, VALUES).unwrap();
+        assert_eq!(index.blobs, [2..5, 5..6]);
+        // Blobs keep the limits and the errors of the preflight too.
+        let same = |bytes: &[u8], limits| {
+            let preflight = message(&schema, 0, bytes, limits).map_err(|e| e.to_string());
+            let index = node_index(&schema, 0, bytes, limits).map_err(|e| e.to_string());
+            assert_eq!(index.map(drop), preflight);
+        };
+        for items in 0..20 {
+            same(&bytes, Limits { depth: 6, items });
+        }
+        for depth in 0..6 {
+            same(&bytes, Limits { depth, items: 100 });
+        }
+        for len in 0..bytes.len() {
+            same(&bytes[..len], VALUES);
+        }
+        same(&[1, 5], Limits { depth: 6, items: 3 });
+        let file_wide: Vec<_> = index.nodes.iter().map(|node| node.file_wide).collect();
+        assert_eq!(file_wide, [false, true]);
+        let blob = Value::decode(&schema, index.blob_type_id, &bytes[index.blobs[0].clone()]);
+        assert_eq!(blob.unwrap().get("bytes"), Some(&Value::Bytes(vec![8, 9])));
+        // A repeated list replaces the first one, and a list of bytes holds no blob.
+        let twice = [1, 1, 1, 8, 1, 1, 0, 0];
+        assert_eq!(
+            node_index(&schema, 0, &twice, VALUES).unwrap().blobs,
+            vec![Range { start: 6, end: 7 }]
+        );
+        schema.defs[0].fields[0].type_id = TYPE_BYTE;
+        let index = node_index(&schema, 0, &[1, 1, 8, 0], VALUES).unwrap();
+        assert!(index.blobs.is_empty());
     }
 }

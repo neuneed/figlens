@@ -747,7 +747,7 @@ mod tests {
         let tree = Tree {
             nodes: Default::default(),
             children: Default::default(),
-            blobs: Vec::new(),
+            blobs: Vec::new().into(),
         };
         let image = |key: &str| json!({"type": "IMAGE", "image": {"hash": key}});
         let node = json!({"id": "1:1", "children": [
@@ -843,9 +843,10 @@ mod tests {
         let huge = frame(100_000.0, 100_000.0);
         let over = frame(8192.0, 4097.0);
         let tree = Tree {
-            nodes: std::collections::HashMap::from([("1:1".into(), &huge), ("1:2".into(), &over)]),
+            nodes: std::collections::HashMap::from([("1:1".into(), &huge), ("1:2".into(), &over)])
+                .into(),
             children: std::collections::HashMap::new(),
-            blobs: Vec::new(),
+            blobs: Vec::new().into(),
         };
         let run = |id: &str, format: Format, scale: f64, max_px: Option<u32>| {
             export(
@@ -948,9 +949,9 @@ mod tests {
                 ("fillPaints", K::Array(paints)),
             ]);
             let tree = Tree {
-                nodes: HashMap::from([("1:1".into(), &node)]),
+                nodes: HashMap::from([("1:1".into(), &node)]).into(),
                 children: HashMap::new(),
-                blobs: Vec::new(),
+                blobs: Vec::new().into(),
             };
             let dir = crate::test_support::TestDir::new();
             let path = dir.join("input.fig");
@@ -1059,12 +1060,13 @@ mod tests {
                 ("1:1".into(), &frame),
                 ("1:2".into(), &tiled),
                 ("1:3".into(), &plain),
-            ]),
+            ])
+            .into(),
             children: std::collections::HashMap::from([(
                 "1:1".into(),
                 vec!["1:2".into(), "1:3".into()],
             )]),
-            blobs: Vec::new(),
+            blobs: Vec::new().into(),
         };
         // No image hash, so nothing is read from the file.
         let warnings = |id: &str| {
@@ -1122,9 +1124,9 @@ mod tests {
         let mut nodes = std::collections::HashMap::from([("1:1".to_owned(), &frame)]);
         nodes.extend(ids.iter().map(|id| (id.clone(), &glass)));
         let tree = crate::Tree {
-            nodes,
+            nodes: nodes.into(),
             children: std::collections::HashMap::from([("1:1".into(), ids)]),
-            blobs: Vec::new(),
+            blobs: Vec::new().into(),
         };
         let fig = Path::new("unread.fig");
         let (_, report) = export(

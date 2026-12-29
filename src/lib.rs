@@ -21,6 +21,7 @@ pub mod export;
 pub mod fonts;
 pub mod freshness;
 pub mod images;
+mod nodes;
 pub mod output;
 mod parse;
 pub mod preview;
@@ -39,7 +40,8 @@ pub mod workspace;
 #[cfg(test)]
 mod test_support;
 
-pub use parse::NodeEntry;
+pub use nodes::{Blobs, LazyNodes, Nodes};
+pub use parse::{NodeEntry, NodeIndex};
 
 const MAGIC: &[u8; 8] = b"fig-kiwi";
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
@@ -215,9 +217,18 @@ impl Document {
         Self::decode_message(&self.schema, &message)
     }
 
-    /// The position and the links of every node, without decoding the message. No command uses it
-    /// yet: it is the first step of reading only a part of a file (#273).
-    pub fn node_index(&self) -> Result<Vec<NodeEntry<'_>>, Box<dyn Error>> {
+    /// The message with no node decoded yet, for `Tree::lazy`.
+    pub fn lazy_nodes(&self) -> Result<LazyNodes<'_>, Box<dyn Error>> {
+        Ok(LazyNodes::new(
+            &self.schema,
+            &self.message,
+            self.node_index()?,
+        ))
+    }
+
+    /// The position and the links of every node, and the position of every blob, without decoding
+    /// the message.
+    pub fn node_index(&self) -> Result<NodeIndex<'_>, Box<dyn Error>> {
         let Some(def) = self.schema.def("Message") else {
             return err("schema has no Message definition");
         };
@@ -343,10 +354,10 @@ pub fn guid_key(guid: &Value) -> Option<String> {
 
 /// Node changes indexed by id, with children ordered as Figma orders them.
 pub struct Tree<'a> {
-    pub nodes: HashMap<String, &'a Value<'a>>,
+    pub nodes: Nodes<'a>,
     pub children: HashMap<String, Vec<String>>,
     /// The message's byte blobs (path commands of geometry and glyphs), by index.
-    pub blobs: Vec<&'a Value<'a>>,
+    pub blobs: Blobs<'a>,
 }
 
 impl<'a> Tree<'a> {
@@ -370,7 +381,7 @@ impl<'a> Tree<'a> {
             Some(Value::Array(blobs)) => blobs.iter().collect(),
             _ => Vec::new(),
         };
-        let mut nodes = HashMap::new();
+        let mut nodes = Nodes::default();
         // One parent per id, from the same record `nodes` keeps (the last one with that guid):
         // `children` and the loop check below must agree on it.
         let mut parents: HashMap<String, (String, String)> = HashMap::new();
@@ -393,6 +404,34 @@ impl<'a> Tree<'a> {
                 nodes.insert(id, node);
             }
         }
+        Tree::linked(nodes, parents, blobs.into())
+    }
+
+    /// The same tree as `Tree::new`, with each node decoded when something first reads it.
+    pub fn lazy(source: &'a LazyNodes<'a>) -> Tree<'a> {
+        let key = |(session, local): (u32, u32)| format!("{session}:{local}");
+        let mut nodes = Nodes::lazy(source);
+        let mut parents: HashMap<String, (String, String)> = HashMap::new();
+        for (at, entry) in source.index.nodes.iter().enumerate() {
+            let Some(id) = entry.guid.map(key) else {
+                continue;
+            };
+            match entry.parent {
+                Some(parent) => {
+                    parents.insert(id.clone(), (key(parent), entry.position.to_string()))
+                }
+                None => parents.remove(&id),
+            };
+            nodes.insert_lazy(id, at);
+        }
+        Tree::linked(nodes, parents, Blobs::Lazy(source))
+    }
+
+    fn linked(
+        mut nodes: Nodes<'a>,
+        parents: HashMap<String, (String, String)>,
+        blobs: Blobs<'a>,
+    ) -> Tree<'a> {
         // A crafted file can make a node its own ancestor. Drop every node whose parent chain
         // loops (and what hangs under it), so every walk up or down the tree ends.
         let dropped: std::collections::HashSet<String> = {
@@ -422,7 +461,7 @@ impl<'a> Tree<'a> {
         };
         // Real files have no loops: skip the filtering then.
         let keep = |id: &String| dropped.is_empty() || !dropped.contains(id);
-        nodes.retain(|id, _| keep(id));
+        nodes.retain(keep);
         let mut children: HashMap<String, Vec<(String, String)>> = HashMap::new();
         for (id, (parent, position)) in parents {
             if keep(&id) {
@@ -528,7 +567,7 @@ mod tests {
         let Some(Value::Array(nodes)) = message.get("nodeChanges") else {
             panic!("no nodeChanges");
         };
-        let index = document.node_index().unwrap();
+        let index = document.node_index().unwrap().nodes;
         assert_eq!(index.len(), nodes.len());
         for (entry, node) in index.iter().zip(nodes) {
             assert_eq!(&decode_entry(&document, entry), node);
@@ -541,12 +580,12 @@ mod tests {
     fn node_index_ranges_decode_one_at_a_time() {
         let file = std::env::var("FIGLENS_PROBE_FILE").expect("FIGLENS_PROBE_FILE");
         let document = Document::open(Path::new(&file)).unwrap();
-        let index = document.node_index().unwrap();
+        let index = document.node_index().unwrap().nodes;
         for entry in &index {
             decode_entry(&document, entry);
         }
-        // Each record starts where the one before it ends, so no byte of the list is left out.
-        assert!(index.windows(2).all(|w| w[0].bytes.end == w[1].bytes.start));
+        // The records are in order. A gap is a record without an id, which the index leaves out.
+        assert!(index.windows(2).all(|w| w[0].bytes.end <= w[1].bytes.start));
         println!("{} ranges", index.len());
     }
 
@@ -622,9 +661,9 @@ mod tests {
             let object = |value| Value::Object("Blob", Fields::from([("bytes", value)]));
             let blob = object(compact.clone());
             let tree = Tree {
-                nodes: HashMap::new(),
+                nodes: HashMap::new().into(),
                 children: HashMap::new(),
-                blobs: vec![&blob],
+                blobs: vec![&blob].into(),
             };
             assert_eq!(tree.blob(0), Some(bytes));
             assert_eq!(tree.blob(1), None);

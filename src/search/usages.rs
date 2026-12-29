@@ -16,7 +16,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 /// Extraction version: a stored generation built with another one is rebuilt. It also versions
 /// the stored fingerprints (`fingerprint`).
-pub(crate) const RELATIONS: &str = "relations-10";
+pub(crate) const RELATIONS: &str = "relations-11";
 /// Relations extracted, in key order; `LIBRARY` is stored apart and not listed here.
 pub(crate) const KINDS: [&str; 7] = [
     "binds_variable",
@@ -123,7 +123,7 @@ pub(crate) fn libraries(tree: &Tree, bounds: &mut Bounds) -> Option<Libraries> {
         return None;
     }
     let mut out = Libraries::new();
-    for node in tree.nodes.values() {
+    for (_, node) in tree.nodes.decode_all() {
         let kind = match node.get("styleType") {
             Some(_) => "style",
             None if plugin_type(node) == "VARIABLE" => "variable",

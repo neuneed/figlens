@@ -129,6 +129,13 @@ fn build(
     if !phase(&storage, &ws, prepared, cancel, state)? || cancel.load(Ordering::SeqCst) {
         return Ok(());
     }
+    // No search reads an index this large, so none would read a model layer of it.
+    if state
+        .lock()
+        .is_ok_and(|s| s["index"]["searchable"] == false)
+    {
+        return Ok(());
+    }
     if !visual && crate::semantic::profile::active(&storage)?.is_none() {
         return Ok(());
     }
@@ -144,7 +151,7 @@ fn build(
     Ok(())
 }
 
-impl Revision<'_> {
+impl Revision<'_, '_> {
     /// The scope a semantic route names for `revision`: a stored layer of this revision, never
     /// widened.
     fn indexed_scope(&self, revision: &str, scope: Option<&str>) -> Result<String> {

@@ -1294,6 +1294,22 @@ fn a_byte_array_blob_past_the_visit_cap_is_unread() {
 }
 
 #[test]
+fn a_variable_font_axis_only_change_is_a_text_change() {
+    let one = |weight| {
+        let axis = obj(vec![
+            ("axisTag", K::UInt(u32::from_be_bytes(*b"wght"))),
+            ("value", K::Float(weight)),
+        ]);
+        let fields = vec![text("Hello"), ("fontVariations", K::Array(vec![axis]))];
+        doc(vec![node(10, Some(1), "TEXT", "Title", fields)])
+    };
+    let n = &run(one(400.0), one(450.0))["frames"][0]["nodes"][0];
+    assert_eq!(n["facets"], json!(["text"]));
+    let fields: Vec<_> = n["fields"].as_object().unwrap().keys().collect();
+    assert_eq!(fields, ["fontVariations"]);
+}
+
+#[test]
 fn a_changed_truncation_line_count_is_a_text_change() {
     let one = |lines| {
         doc(vec![node(

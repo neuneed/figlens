@@ -750,8 +750,8 @@ struct Memory {
 }
 
 /// One saved revision, shared read-only by the request workers.
-struct Revision<'r> {
-    tree: &'r Tree<'r>,
+struct Revision<'r, 't> {
+    tree: &'r Tree<'t>,
     index: Value,
     file: &'r Path,
     initial: Option<&'r str>,
@@ -783,7 +783,7 @@ const INDEXED_SCOPES: usize = 2;
 /// Query parameters one search or usages route takes.
 const MAX_PARAMS: usize = 32;
 
-impl Revision<'_> {
+impl Revision<'_, '_> {
     fn serve(&self, stream: TcpStream) {
         let route = request(&stream, self.authority, self.token);
         // Close idle sockets silently: an error written there would answer the browser's next request.
@@ -978,7 +978,7 @@ impl Revision<'_> {
     }
 }
 
-impl Revision<'_> {
+impl Revision<'_, '_> {
     /// Ranked search (`search/<revision>?q=…`) or exact usages (`usages/<revision>?target=…`)
     /// over this revision's index of `scope`. Refused queries answer `{"error": …}`.
     fn relations(&self, usages: bool, rest: &str) -> Result<Vec<u8>> {

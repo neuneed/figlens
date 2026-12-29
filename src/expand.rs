@@ -824,9 +824,13 @@ fn entries(list: Option<&Value>, source: Option<&str>) -> Patches {
 /// Merges field by field: an outer entry that only carries other fields (e.g. fillGeometry) must not hide the inner size.
 fn nest(outer: &Patches, prefix: &str, inner: Patches) -> Patches {
     let mut merged = outer.clone();
-    for (k, patch) in inner {
+    for (k, mut patch) in inner {
         let full = format!("{prefix};{k}");
         let outer_patch = outer.get(&full).cloned().unwrap_or_default();
+        // The inner axis values belong to the inner font.
+        if outer_patch.props.contains_key("fontName") {
+            patch.props.remove("fontVariations");
+        }
         merged.insert(full, outer_patch.over(patch));
     }
     merged

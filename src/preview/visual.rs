@@ -71,7 +71,7 @@ fn request(fields: &[(String, String)]) -> Result<search::Request> {
     Ok(req)
 }
 
-impl Revision<'_> {
+impl Revision<'_, '_> {
     /// The selected stored layer of this file, under the workspace's retained source identity.
     fn visual_reference(&self, node: &str) -> Result<Input> {
         if !valid_id(node) || !self.tree.nodes.contains_key(node) {
