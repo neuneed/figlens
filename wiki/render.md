@@ -32,6 +32,6 @@ How figlens turns expanded nodes into SVG and raster images: text styles and gly
 
 ## Known rendering diagnostics
 
-Original-image reads enforce the shared per-image and per-scope [parsing budgets](parsing.md) on ZIP-decompressed source bytes. Each prepared source image and each raster output (export after `scale`/`maxSize`, bundle 2x composite/1x reference, preview, `pixmap`) is limited to 33,554,432 pixels (128 MiB RGBA) and rechecked before allocation or decode; there is no cumulative source-image pixel limit. Over-budget readable dimensions fail with sizing advice (a bundle 2x composite becomes missing; a 1x reference fails the bundle); unreadable headers keep main's data and missing behavior and are never decoded. Pure SVG canvas is not raster-bounded. This bounds one allocation, not RSS.
+Original-image reads enforce the shared per-image and per-scope [parsing budgets](parsing.md) before output is written. A raster render refuses an output over 134,217,728 pixels or a drawn source image over 33,554,432 (no total); a bundle only lists an oversized composite as missing. SVG output has no pixel limit.
 
 What the renderer reports as skipped or approximated, how `export`/bundle warnings carry it, and measuring a warned layer with `export --hide`: [render diagnostics](render-diagnostics.md), loaded with the `bundle` topic.

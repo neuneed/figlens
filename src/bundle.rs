@@ -289,7 +289,8 @@ pub fn write_with_states(
                                 let (svg, left_out) = Svg::new(tree, &lookup)
                                     .for_raster()
                                     .document_reporting(n, area, 2.0);
-                                render::png(&svg).map(|png| (png, left_out))
+                                render::encode_png(&prepared.pixmap(&svg)?)
+                                    .map(|png| (png, left_out))
                             }),
                     )
                 })
@@ -297,7 +298,7 @@ pub fn write_with_states(
         },
         || {
             let (svg, left_out) = prepared.export_svg_reporting(tree, area, 1.0, false);
-            render::png(&svg).map(|png| (png, left_out))
+            render::encode_png(&prepared.pixmap(&svg)?).map(|png| (png, left_out))
         },
     );
     for (id, png) in plan.composites.iter().zip(renders?) {
@@ -1039,7 +1040,7 @@ mod tests {
         let huge_composite = obj(vec![
             ("type", K::Enum("NodeType", "RECTANGLE")),
             ("name", K::String("Huge composite".into())),
-            ("size", size(2900.0, 2900.0)),
+            ("size", size(5800.0, 5800.0)),
             ("fillPaints", image_paint),
             ("blendMode", K::Enum("BlendMode", "MULTIPLY")),
         ]);
@@ -1104,12 +1105,12 @@ mod tests {
         // A failed bundle must leave an existing output file untouched.
         assert_eq!(std::fs::read(&huge_out).unwrap(), previous);
         // Both 2x composite (missing asset) and 1x reference (bundle failure) tell the caller
-        // to shrink the node or scope; bundle takes no scale/maxSize arguments.
+        // to shrink the node or scope; bundle takes no scale or maximum size.
         let advised = |error: &str| {
-            error.contains("render budget")
+            error.contains("pixel limit")
                 && error.contains("smaller node or narrower scope")
                 && !error.contains("scale")
-                && !error.contains("maxSize")
+                && !error.contains("maximum size")
         };
         assert!(
             advised(composite_error) && advised(&error),
@@ -1118,7 +1119,7 @@ mod tests {
     }
 
     #[test]
-    fn bundle_accepts_individually_valid_source_images_without_a_cumulative_limit() {
+    fn bundle_limits_each_drawn_image_and_not_their_total() {
         use kiwi_schema::Value as K;
         use std::collections::HashMap;
         use std::fs::File;
@@ -1155,9 +1156,10 @@ mod tests {
         truncated_webp[0..4].copy_from_slice(b"RIFF");
         truncated_webp[8..12].copy_from_slice(b"WEBP");
         truncated_webp[12..16].copy_from_slice(b"VP8X");
-        // Each large header is under 33,554,432 pixels; together they exceed it.
+        // Each drawn header is under the limit; together they exceed it. A hidden one is over it.
         let big_a = png_header(4096, 4097);
         let big_b = png_header(4097, 4096);
+        let huge = png_header(8192, 4097);
         let frame = obj(vec![
             ("type", K::Enum("NodeType", "FRAME")),
             ("name", K::String("Frame".into())),
@@ -1173,25 +1175,30 @@ mod tests {
                 ]),
             ),
         ]);
-        let hidden = |name: &str, hash: &str| {
+        let layer = |name: &str, hash: &str, visible: bool| {
             obj(vec![
                 ("type", K::Enum("NodeType", "RECTANGLE")),
                 ("name", K::String(name.to_owned())),
                 ("size", size(4.0, 4.0)),
-                ("visible", K::Bool(false)),
+                ("visible", K::Bool(visible)),
                 ("fillPaints", K::Array(vec![image_paint(hash)])),
             ])
         };
-        let hidden_a = hidden("Big A", "big_a");
-        let hidden_b = hidden("Big B", "big_b");
+        let layer_a = layer("Big A", "big_a", true);
+        let layer_b = layer("Big B", "big_b", true);
+        let layer_c = layer("Too big", "huge", false);
         let tree = Tree {
             nodes: HashMap::from([
                 ("1:1".into(), &frame),
-                ("1:2".into(), &hidden_a),
-                ("1:3".into(), &hidden_b),
+                ("1:2".into(), &layer_a),
+                ("1:3".into(), &layer_b),
+                ("1:4".into(), &layer_c),
             ])
             .into(),
-            children: HashMap::from([("1:1".into(), vec!["1:2".into(), "1:3".into()])]),
+            children: HashMap::from([(
+                "1:1".into(),
+                vec!["1:2".into(), "1:3".into(), "1:4".into()],
+            )]),
             blobs: Vec::new().into(),
         };
         let dir = crate::test_support::TestDir::new();
@@ -1205,6 +1212,7 @@ mod tests {
             ("normal", &normal),
             ("big_a", &big_a),
             ("big_b", &big_b),
+            ("huge", &huge),
         ] {
             zip.start_file(
                 format!("images/{hash}"),
@@ -1243,6 +1251,7 @@ mod tests {
             ("normal", &normal),
             ("big_a", &big_a),
             ("big_b", &big_b),
+            ("huge", &huge),
         ] {
             let path = path_of(key);
             let mut bytes = Vec::new();
@@ -1264,6 +1273,21 @@ mod tests {
         assert!(
             pixel.red() > 250 && pixel.green() < 5 && pixel.blue() < 5,
             "{pixel:?}"
+        );
+
+        // Drawn, the oversized image fails the bundle.
+        let drawn = layer("Too big", "huge", true);
+        let tree = Tree {
+            nodes: HashMap::from([("1:1".into(), &frame), ("1:4".into(), &drawn)]).into(),
+            children: HashMap::from([("1:1".into(), vec!["1:4".into()])]),
+            blobs: Vec::new().into(),
+        };
+        let error = write(&tree, &fig, None, None, None, "1:1", &out).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("embedded image huge is 8192x4097"),
+            "{error}"
         );
     }
 

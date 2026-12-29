@@ -4,10 +4,9 @@
 //! carries glyph outlines, all as command blobs, so no font files are needed. Everything is
 //! written in page coordinates; the SVG's viewBox picks the region.
 //!
-//! Raster outputs and prepared source images are bounded to [`MAX_RENDER_PIXELS`] before any
-//! bitmap allocation or pixel decode. Source images are checked from their headers without
-//! decoding; unreadable headers keep the existing missing/unsupported behavior. Pure SVG output
-//! that allocates no bitmap is not restricted by the raster budget.
+//! A raster render checks its output size ([`MAX_OUTPUT_PIXELS`]) and, from their headers, the
+//! images it draws ([`MAX_IMAGE_PIXELS`]) before it allocates or decodes a bitmap. An SVG
+//! file keeps its images encoded, so neither limit applies to it.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -19,24 +18,23 @@ use serde_json::Value as Json;
 use crate::Tree;
 use crate::expand::{Mat, Vec2};
 
-/// Maximum pixels for one raster output or one prepared source image: 33,554,432 pixels
-/// (128 MiB RGBA). There is no cumulative limit across source images.
-pub const MAX_RENDER_PIXELS: u64 = 33_554_432;
+/// Maximum pixels for one source image a raster render decodes (128 MiB RGBA). There is no
+/// cumulative limit across source images.
+pub const MAX_IMAGE_PIXELS: u64 = 33_554_432;
 
-/// Checked raster output size for an export after `scale`/`maxSize`.
+/// Maximum pixels for one raster output (512 MiB RGBA). Ordinary long pages at 2x are
+/// larger than `MAX_IMAGE_PIXELS`.
+pub const MAX_OUTPUT_PIXELS: u64 = 134_217_728;
+
+/// Checked raster output size for an export after its scale and maximum size.
 pub(crate) fn checked_pixel_size(
     width: f64,
     height: f64,
     what: &str,
 ) -> Result<(u32, u32), String> {
-    checked_pixel_size_suggesting(
-        width,
-        height,
-        what,
-        "reduce scale, maxSize or the exported bounds",
-        "reduce scale or export a smaller node",
-        "reduce scale or maxSize, or export a smaller node",
-    )
+    // Shared by the CLI (`--max-size`) and MCP (`maxSize`), so it names neither.
+    const ADVICE: &str = "reduce the scale or the maximum size, or export a smaller node";
+    checked_size(width, height, what, ADVICE)
 }
 
 /// Checked raster output size for a bundle composite or reference, which have no scale options.
@@ -45,40 +43,27 @@ pub(crate) fn checked_bundle_pixel_size(
     height: f64,
     what: &str,
 ) -> Result<(u32, u32), String> {
-    const ADVICE: &str = "choose a smaller node or narrower scope";
-    checked_pixel_size_suggesting(width, height, what, ADVICE, ADVICE, ADVICE)
+    checked_size(
+        width,
+        height,
+        what,
+        "choose a smaller node or narrower scope",
+    )
 }
 
-fn checked_pixel_size_suggesting(
-    width: f64,
-    height: f64,
-    what: &str,
-    too_large: &str,
-    overflow: &str,
-    over_budget: &str,
-) -> Result<(u32, u32), String> {
+fn checked_size(width: f64, height: f64, what: &str, advice: &str) -> Result<(u32, u32), String> {
     if !width.is_finite() || !height.is_finite() || width < 0.0 || height < 0.0 {
         return Err(format!("{what} has invalid dimensions {width}x{height}"));
     }
     let px = |len: f64| (len - 1e-3).ceil().max(1.0);
     let (w, h) = (px(width), px(height));
-    if w > u32::MAX as f64 || h > u32::MAX as f64 {
+    // Both sides of a size within the limit are far below `u32::MAX`.
+    if w * h > MAX_OUTPUT_PIXELS as f64 {
         return Err(format!(
-            "{what} is too large ({w}x{h} px) for a raster image, over the {MAX_RENDER_PIXELS}-pixel render budget; {too_large}"
+            "{what} is {w}x{h} px, over the {MAX_OUTPUT_PIXELS}-pixel limit for a raster image; {advice}"
         ));
     }
-    let (wu, hu) = (w as u64, h as u64);
-    let pixels = wu.checked_mul(hu).ok_or_else(|| {
-        format!(
-            "{what} ({wu}x{hu} px) overflows the {MAX_RENDER_PIXELS}-pixel render budget; {overflow}"
-        )
-    })?;
-    if pixels > MAX_RENDER_PIXELS {
-        return Err(format!(
-            "{what} is {wu}x{hu} px ({pixels} pixels), over the {MAX_RENDER_PIXELS}-pixel render budget; {over_budget}"
-        ));
-    }
-    Ok((wu as u32, hu as u32))
+    Ok((w as u32, h as u32))
 }
 
 /// Expanded render input and original image bytes for one selected export node.
@@ -92,7 +77,6 @@ impl Prepared {
     pub fn new(tree: &Tree, fig: &Path, id: &str) -> Result<Self, Box<dyn Error>> {
         let document = crate::rest::resolve_render_nodes(tree, id)?;
         let images = images(fig, &document["document"])?;
-        check_source_images(&images)?;
         Ok(Self { document, images })
     }
 
@@ -106,7 +90,6 @@ impl Prepared {
         } else {
             read_images(crate::open_zip_bytes(bytes)?, refs)?
         };
-        check_source_images(&images)?;
         Ok(Self { document, images })
     }
 
@@ -139,6 +122,11 @@ impl Prepared {
             .clipped(clip)
             .backdrop(n, area)
             .document_reporting(n, area, scale)
+    }
+
+    /// Rasterizes an SVG drawn from these images, naming one that is too large.
+    pub fn pixmap(&self, svg: &str) -> Result<resvg::tiny_skia::Pixmap, String> {
+        pixmap_naming(svg, &self.images)
     }
 }
 
@@ -1127,29 +1115,24 @@ fn raster_image_size(b: &[u8]) -> Option<(u64, u64)> {
     image_header_size(b)
 }
 
-/// Check one source image before it can be decoded into a bitmap. Unreadable or unsupported
-/// headers are left to the existing renderer and missing-asset paths.
-fn check_source_image(key: &str, bytes: &[u8]) -> Result<(), String> {
+/// Check one source image from its header before it is decoded; an error names its key in `images`.
+/// Unreadable or unsupported headers are left to the existing renderer and missing-asset paths.
+pub(crate) fn check_source_image(
+    bytes: &[u8],
+    images: &HashMap<String, Vec<u8>>,
+) -> Result<(), String> {
     let Some((w, h)) = raster_image_size(bytes) else {
         return Ok(());
     };
-    let pixels = w.saturating_mul(h);
-    if pixels > MAX_RENDER_PIXELS {
+    if w.saturating_mul(h) > MAX_IMAGE_PIXELS {
+        let name = images
+            .iter()
+            .find(|(_, image)| *image == bytes)
+            .map(|(key, _)| format!(" {key}"))
+            .unwrap_or_default();
         return Err(format!(
-            "embedded image {key} is {w}x{h} px ({pixels} pixels), over the {MAX_RENDER_PIXELS}-pixel render budget; use a smaller image or export a smaller node"
+            "embedded image{name} is {w}x{h} px, over the {MAX_IMAGE_PIXELS}-pixel limit for a source image; use a smaller image, or a node that does not draw it"
         ));
-    }
-    Ok(())
-}
-
-/// Each source image is limited separately; there is no cumulative source-image pixel budget.
-fn check_source_images(images: &HashMap<String, Vec<u8>>) -> Result<(), Box<dyn Error>> {
-    let mut keys: Vec<&String> = images.keys().collect();
-    keys.sort();
-    for key in keys {
-        if let Err(error) = check_source_image(key, &images[key]) {
-            return Err(error.into());
-        }
     }
     Ok(())
 }
@@ -1462,7 +1445,8 @@ impl<'t, 'a> Svg<'t, 'a> {
         let Some((w, h)) = raster_image_size(&bytes).filter(|_| self.mips.is_some()) else {
             return (bytes, 0);
         };
-        if w.saturating_mul(h) > MAX_RENDER_PIXELS {
+        // Left as it is: `pixmap` refuses it before decoding.
+        if w.saturating_mul(h) > MAX_IMAGE_PIXELS {
             return (bytes, 0);
         }
         let (w, h) = (w as f64, h as f64);
@@ -2720,24 +2704,25 @@ pub fn png(svg: &str) -> Result<Vec<u8>, String> {
 
 /// Rasterizes an SVG document to premultiplied RGBA pixels.
 pub fn pixmap(svg: &str) -> Result<resvg::tiny_skia::Pixmap, String> {
+    pixmap_naming(svg, &HashMap::new())
+}
+
+/// `pixmap`, where an error about an oversized image names its key in `images`.
+fn pixmap_naming(
+    svg: &str,
+    images: &HashMap<String, Vec<u8>>,
+) -> Result<resvg::tiny_skia::Pixmap, String> {
     // Images are embedded as data: URLs; never let an href read a file from disk.
     let mut options = resvg::usvg::Options::default();
     options.image_href_resolver.resolve_string = Box::new(|_, _| None);
     let tree = resvg::usvg::Tree::from_str(svg, &options).map_err(|e| e.to_string())?;
     let size = tree.size().to_int_size();
-    if size.width() == 0 || size.height() == 0 {
-        return Err("empty image".into());
-    }
     checked_pixel_size(
         f64::from(size.width()),
         f64::from(size.height()),
         "raster image",
     )?;
-    // Recheck embedded raster dimensions before resvg decodes them. usvg only keeps images
-    // whose headers imagesize could read; unreadable headers were skipped without a failure.
-    let mut embedded = Ok(());
-    check_pixmap_images(tree.root(), &mut embedded);
-    embedded?;
+    check_drawn_images(tree.root(), images)?;
     let mut pixmap =
         resvg::tiny_skia::Pixmap::new(size.width(), size.height()).ok_or("empty image")?;
     let s = |v: u32, f: f32| v as f32 / f;
@@ -2749,36 +2734,34 @@ pub fn pixmap(svg: &str) -> Result<resvg::tiny_skia::Pixmap, String> {
     Ok(pixmap)
 }
 
-/// Checks every raster image reachable from `group` (including patterns, masks and filters)
-/// against the pixel budget before resvg decodes it.
-fn check_pixmap_images(group: &resvg::usvg::Group, result: &mut Result<(), String>) {
-    if result.is_err() {
-        return;
-    }
+/// Checks every raster image drawn under `group` (including patterns, masks and filters) before
+/// resvg decodes it. Images of hidden layers are not in the SVG, so they never fail a render.
+fn check_drawn_images(
+    group: &resvg::usvg::Group,
+    images: &HashMap<String, Vec<u8>>,
+) -> Result<(), String> {
+    use resvg::usvg::{ImageKind, Node};
     for node in group.children() {
         match node {
-            resvg::usvg::Node::Group(group) => check_pixmap_images(group, result),
-            resvg::usvg::Node::Image(image) => match image.kind() {
-                resvg::usvg::ImageKind::PNG(bytes)
-                | resvg::usvg::ImageKind::JPEG(bytes)
-                | resvg::usvg::ImageKind::GIF(bytes)
-                | resvg::usvg::ImageKind::WEBP(bytes) => {
-                    if let Some((w, h)) = image_header_size(bytes) {
-                        let pixels = w.saturating_mul(h);
-                        if pixels > MAX_RENDER_PIXELS {
-                            *result = Err(format!(
-                                "embedded image is {w}x{h} px ({pixels} pixels), over the {MAX_RENDER_PIXELS}-pixel render budget; reduce scale or maxSize, or export a smaller node"
-                            ));
-                            return;
-                        }
-                    }
-                }
-                resvg::usvg::ImageKind::SVG(tree) => check_pixmap_images(tree.root(), result),
+            Node::Group(group) => check_drawn_images(group, images)?,
+            Node::Image(image) => match image.kind() {
+                ImageKind::PNG(bytes)
+                | ImageKind::JPEG(bytes)
+                | ImageKind::GIF(bytes)
+                | ImageKind::WEBP(bytes) => check_source_image(bytes, images)?,
+                ImageKind::SVG(tree) => check_drawn_images(tree.root(), images)?,
             },
             _ => {}
         }
-        node.subroots(|subroot| check_pixmap_images(subroot, result));
+        let mut result = Ok(());
+        node.subroots(|root| {
+            if result.is_ok() {
+                result = check_drawn_images(root, images);
+            }
+        });
+        result?;
     }
+    Ok(())
 }
 
 /// Layout box from a REST node (`absoluteBoundingBox`).

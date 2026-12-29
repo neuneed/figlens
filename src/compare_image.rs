@@ -178,7 +178,7 @@ pub fn compare(
         )));
     }
     let (svg, dropped) = prepared.export_svg_reporting(tree, area, scale, true);
-    let render = render::pixmap(&svg)?;
+    let render = prepared.pixmap(&svg)?;
     let (w, h) = (render.width().min(sw), render.height().min(sh));
     // Scored rows: the overlap, plus the frame rows a short full-page capture lacks.
     let full = if short { render.height() } else { h };

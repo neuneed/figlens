@@ -236,7 +236,7 @@ pub(crate) fn prepared_export(
         Some(max) if longest > f64::from(max) => scale * f64::from(max) / longest,
         _ => scale,
     };
-    // Check the scaled raster size after scale/maxSize and before SVG generation or allocation.
+    // Check the size after scale and `max_px`, before the SVG is generated.
     render::checked_pixel_size(
         width * scale,
         height * scale,
@@ -244,7 +244,7 @@ pub(crate) fn prepared_export(
     )?;
     let (svg, dropped) = prepared.export_svg_reporting(tree, area, scale, layout);
     note(&dropped);
-    let pixmap = render::pixmap(&svg)?;
+    let pixmap = prepared.pixmap(&svg)?;
     Ok((encode(&pixmap, format, quality, max_bytes)?, report))
 }
 
@@ -613,7 +613,7 @@ fn grow(m: &[u64; 64]) -> [u64; 64] {
 /// None when the SVG does not parse or draws no path.
 fn shape(svg: &[u8]) -> Option<Shape> {
     use resvg::tiny_skia::PathSegment as S;
-    use resvg::usvg::{Group, Node, Options, Tree};
+    use resvg::usvg::{Group, ImageHrefResolver, Node, Options, Tree};
     fn clipped(group: &Group) -> bool {
         group.clip_path().is_some()
             || group.mask().is_some()
@@ -658,6 +658,12 @@ fn shape(svg: &[u8]) -> Option<Shape> {
     // Never let an href read a file from disk.
     let mut options = Options::default();
     options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    // An oversized image is left out of the comparison instead of being decoded.
+    let load = ImageHrefResolver::default_data_resolver();
+    options.image_href_resolver.resolve_data = Box::new(move |mime, data, options| {
+        render::check_source_image(&data, &Default::default()).ok()?;
+        load(mime, data, options)
+    });
     let tree = Tree::from_data(svg, &options).ok()?;
     let mut outline = Vec::new();
     walk(tree.root(), &mut outline);
@@ -841,7 +847,7 @@ mod tests {
             ])
         };
         let huge = frame(100_000.0, 100_000.0);
-        let over = frame(8192.0, 4097.0);
+        let over = frame(16384.0, 8193.0);
         let tree = Tree {
             nodes: std::collections::HashMap::from([("1:1".into(), &huge), ("1:2".into(), &over)])
                 .into(),
@@ -869,9 +875,8 @@ mod tests {
             .expect("oversized raster export must fail")
             .to_string();
         assert!(
-            error.contains("render budget")
-                && error.contains("scale")
-                && error.contains("maxSize")
+            error.contains("pixel limit")
+                && error.contains("the scale or the maximum size")
                 && error.contains("smaller node")
                 && !error.contains("narrower scope"),
             "{error}"
@@ -882,13 +887,13 @@ mod tests {
 
         // One pixel over the threshold fails for raster only; SVG canvas stays unbounded.
         let (svg, _) = run("1:2", Format::Svg, 1.0, None).expect("SVG canvas is not limited");
-        assert_eq!((svg.width, svg.height), (8192, 4097));
+        assert_eq!((svg.width, svg.height), (16384, 8193));
         let error = run("1:2", Format::Png, 1.0, None)
             .err()
             .expect("over-budget raster must fail")
             .to_string();
         assert!(
-            error.contains("8192x4097") && error.contains("render budget"),
+            error.contains("16384x8193") && error.contains("pixel limit"),
             "{error}"
         );
 
@@ -902,11 +907,35 @@ mod tests {
         }
         let (svg, _) =
             run("1:2", Format::Svg, f64::NAN, None).expect("SVG export ignores raster scale");
-        assert_eq!((svg.width, svg.height), (8192, 4097));
+        assert_eq!((svg.width, svg.height), (16384, 8193));
     }
 
     #[test]
-    fn source_pixel_budget_and_unreadable_images_keep_main_export_semantics() {
+    fn matching_leaves_out_an_oversized_image() {
+        let mask = |height: u32| {
+            let mut bytes = Vec::new();
+            let mut encoder = png::Encoder::new(&mut bytes, 8192, height);
+            encoder.set_depth(png::BitDepth::One);
+            let mut writer = encoder.write_header().unwrap();
+            writer
+                .write_image_data(&vec![0; 1024 * height as usize])
+                .unwrap();
+            writer.finish().unwrap();
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><path d="M0 0h8v16h-8z"/><image x="8" width="8" height="16" preserveAspectRatio="none" href="data:image/png;base64,{}"/></svg>"#,
+                render::base64(&bytes)
+            );
+            shape(svg.as_bytes()).unwrap().mask
+        };
+        let path =
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><path d="M0 0h8v16h-8z"/></svg>"#;
+        let alone = shape(path).unwrap().mask;
+        assert_ne!(mask(1), alone, "a small image counts");
+        assert_eq!(mask(4097), alone);
+    }
+
+    #[test]
+    fn only_a_drawn_oversized_image_fails_a_raster_export() {
         use kiwi_schema::Value as K;
         use std::collections::HashMap;
         use std::fs::File;
@@ -923,34 +952,40 @@ mod tests {
             png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
             png
         };
+        // The frame draws `hashes`; a hidden layer in it has every other image.
         let run = |images: &[(&str, Vec<u8>)],
                    hashes: &[&str],
                    format: Format|
          -> Result<Image, String> {
-            let paints = hashes
-                .iter()
-                .map(|hash| {
-                    object(vec![
-                        ("type", K::Enum("PaintType", "IMAGE")),
-                        (
-                            "image",
-                            object(vec![("hash", K::String((*hash).to_owned()))]),
-                        ),
-                    ])
-                })
-                .collect();
-            let node = object(vec![
-                ("type", K::Enum("NodeType", "FRAME")),
-                ("name", K::String("Frame".into())),
-                (
-                    "size",
-                    object(vec![("x", K::Float(8.0)), ("y", K::Float(8.0))]),
-                ),
-                ("fillPaints", K::Array(paints)),
-            ]);
+            let node = |visible: bool| {
+                let paints = images
+                    .iter()
+                    .filter(|(hash, _)| hashes.contains(hash) == visible)
+                    .map(|(hash, _)| {
+                        object(vec![
+                            ("type", K::Enum("PaintType", "IMAGE")),
+                            (
+                                "image",
+                                object(vec![("hash", K::String((*hash).to_owned()))]),
+                            ),
+                        ])
+                    })
+                    .collect();
+                object(vec![
+                    ("type", K::Enum("NodeType", "FRAME")),
+                    ("name", K::String("Frame".into())),
+                    ("visible", K::Bool(visible)),
+                    (
+                        "size",
+                        object(vec![("x", K::Float(8.0)), ("y", K::Float(8.0))]),
+                    ),
+                    ("fillPaints", K::Array(paints)),
+                ])
+            };
+            let (frame, hidden) = (node(true), node(false));
             let tree = Tree {
-                nodes: HashMap::from([("1:1".into(), &node)]).into(),
-                children: HashMap::new(),
+                nodes: HashMap::from([("1:1".into(), &frame), ("1:2".into(), &hidden)]).into(),
+                children: HashMap::from([("1:1".into(), vec!["1:2".into()])]),
                 blobs: Vec::new().into(),
             };
             let dir = crate::test_support::TestDir::new();
@@ -970,19 +1005,17 @@ mod tests {
                 .map_err(|e| e.to_string())
         };
 
-        // A readable over-budget source image fails PNG and SVG exports before rendering.
-        let huge = png_header(8192, 4097);
-        for format in [Format::Png, Format::Svg] {
-            let error = run(&[("huge", huge.clone())], &["huge"], format)
-                .err()
-                .expect("over-budget source image must fail");
-            assert!(
-                error.contains("huge")
-                    && error.contains("8192x4097")
-                    && error.contains("render budget"),
-                "{format:?}: {error}"
-            );
-        }
+        let huge = [("huge", png_header(8192, 4097))];
+        let error = run(&huge, &["huge"], Format::Png)
+            .err()
+            .expect("a drawn oversized image must fail a raster export");
+        assert!(
+            error.contains("embedded image huge is 8192x4097"),
+            "{error}"
+        );
+        // SVG decodes nothing, and a hidden layer's image is never decoded.
+        run(&huge, &["huge"], Format::Svg).expect("SVG has no pixel limit");
+        run(&huge, &[], Format::Png).expect("a hidden layer's image is not drawn");
 
         // Bad and truncated headers coexist with a normal image in PNG and SVG output.
         let normal = render::png(

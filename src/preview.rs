@@ -190,9 +190,8 @@ fn data(tree: &Tree, file: &Path, id: &str, image: bool) -> Result<Value> {
     let coverage = json!({"scopeId":id,"complete":if warnings.is_empty() { Value::Null } else { json!(false) },
         "warnings":warnings,"reasons":["asset_renders_unchecked"]});
     let png = if image {
-        Some(render::png(
-            &p.export_svg(tree, 1.0).ok_or("nothing to render")?,
-        )?)
+        let svg = p.export_svg(tree, 1.0).ok_or("nothing to render")?;
+        Some(render::encode_png(&p.pixmap(&svg)?)?)
     } else {
         None
     };
