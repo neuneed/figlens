@@ -1202,6 +1202,110 @@ fn per_side_strokes_draw_with_a_zero_stroke_weight_from_geometry_or_the_box() {
 }
 
 #[test]
+fn an_open_path_draws_its_aligned_stroke_centered() {
+    use kiwi_schema::Value as K;
+    use std::collections::HashMap;
+    let object =
+        |fields: Vec<(&'static str, K<'static>)>| K::Object("Test", fields.into_iter().collect());
+    // An outline through `points`, closed or not.
+    let blob = |points: &[(f32, f32)], closed: bool| {
+        let mut bytes = Vec::new();
+        for (i, (x, y)) in points.iter().enumerate() {
+            bytes.push(if i == 0 { 1 } else { 2 });
+            bytes.extend(x.to_le_bytes());
+            bytes.extend(y.to_le_bytes());
+        }
+        if closed {
+            bytes.push(0);
+        }
+        object(vec![("bytes", K::Bytes(bytes))])
+    };
+    let geometry = |i: u32| K::Array(vec![object(vec![("commandsBlob", K::UInt(i))])]);
+    let color = object(vec![
+        ("r", K::Float(0.0)),
+        ("g", K::Float(0.0)),
+        ("b", K::Float(1.0)),
+        ("a", K::Float(1.0)),
+    ]);
+    let paint = object(vec![
+        ("type", K::Enum("PaintType", "SOLID")),
+        ("color", color),
+    ]);
+    let vector = |align: &'static str, (x, y): (f32, f32), fill: u32, stroke: u32| {
+        object(vec![
+            ("type", K::Enum("NodeType", "VECTOR")),
+            ("size", object(vec![("x", K::Float(x)), ("y", K::Float(y))])),
+            ("strokeWeight", K::Float(4.0)),
+            ("strokeAlign", K::Enum("StrokeAlign", align)),
+            ("strokePaints", K::Array(vec![paint.clone()])),
+            ("fillGeometry", geometry(fill)),
+            ("strokeGeometry", geometry(stroke)),
+        ])
+    };
+    let square = [(0., 0.), (16., 0.), (16., 16.), (0., 16.)];
+    let blobs = [
+        blob(&[(0., 0.), (16., 0.)], false),
+        blob(&[(0., -2.), (16., -2.), (16., 2.), (0., 2.)], true),
+        blob(&[(0., 0.), (16., 16.)], false),
+        blob(
+            &[(1.5, -1.5), (17.5, 14.5), (14.5, 17.5), (-1.5, 1.5)],
+            true,
+        ),
+        blob(&square, true),
+        blob(&[(0., -4.), (16., -4.), (16., 4.), (0., 4.)], true),
+        blob(&[(0., 0.), (16., 0.), (16., 16.)], false),
+        blob(
+            &[
+                (0., -2.),
+                (18., -2.),
+                (18., 16.),
+                (14., 16.),
+                (14., 2.),
+                (0., 2.),
+            ],
+            true,
+        ),
+    ];
+    let (line, diagonal, closed, bent) = (
+        vector("INSIDE", (16., 0.), 0, 1),
+        vector("INSIDE", (16., 16.), 2, 3),
+        vector("INSIDE", (16., 16.), 4, 5),
+        vector("OUTSIDE", (16., 16.), 6, 7),
+    );
+    let tree = Tree {
+        nodes: HashMap::from([
+            ("1:1".into(), &line),
+            ("1:2".into(), &diagonal),
+            ("1:3".into(), &closed),
+            ("1:4".into(), &bent),
+        ]),
+        children: HashMap::new(),
+        blobs: blobs.iter().collect(),
+    };
+    let images = |_: &str| None;
+    let alpha = |id: &str, area: Rect, x: u32, y: u32| {
+        let doc = crate::rest::render_nodes(&tree, id);
+        let n = &doc["document"];
+        let stored = if id == "1:4" { "OUTSIDE" } else { "INSIDE" };
+        assert_eq!(n["strokeAlign"], stored, "REST keeps the stored value");
+        assert_eq!(render_bounds(n), Some(area));
+        let rest = &crate::rest::nodes(&tree, id)["document"]["absoluteRenderBounds"];
+        assert_eq!(*rest, n["absoluteRenderBounds"]);
+        let svg = Svg::new(&tree, &images).document(n, area, 1.0);
+        pixmap(&svg).unwrap().pixel(x, y).unwrap().alpha()
+    };
+    let flat = [0.0, -2.0, 16.0, 2.0];
+    assert!((0..4).all(|y| alpha("1:1", flat, 8, y) == 255));
+    let slanted = [-1.5, -1.5, 17.5, 17.5];
+    assert_eq!(alpha("1:2", slanted, 9, 9), 255);
+    assert_eq!(alpha("1:2", slanted, 16, 2), 0);
+    // The half of the stroke on the inner side of the bend is drawn too.
+    assert_eq!(alpha("1:4", [0.0, -2.0, 18.0, 16.0], 8, 3), 255);
+    // A closed path still keeps only the part of the stroke inside it.
+    assert_eq!(alpha("1:3", [0.0, 0.0, 16.0, 4.0], 8, 1), 255);
+}
+
+#[test]
 fn background_blur_continues_past_the_clipping_frame_edge() {
     let tree = Tree {
         nodes: Default::default(),
@@ -1858,4 +1962,197 @@ fn base64_pads_like_the_standard_alphabet() {
         (base64(b"Man"), base64(b"Ma"), base64(b"M")),
         ("TWFu".into(), "TWE=".into(), "TQ==".into())
     );
+}
+
+#[test]
+fn a_blended_layer_in_a_mask_or_a_clip_blends_with_what_is_behind() {
+    use serde_json::json;
+    let tree = Tree {
+        nodes: Default::default(),
+        children: Default::default(),
+        blobs: Vec::new(),
+    };
+    let node = |kind: &str, color: Option<[f64; 3]>, extra: Json| {
+        let fills = color
+            .map(|[r, g, b]| json!([{"type": "SOLID", "color": {"r": r, "g": g, "b": b, "a": 1}}]));
+        let mut n = json!({"id": "1:1", "type": kind, "blendMode": "PASS_THROUGH", "_r": {
+            "m": [1, 0, 0, 1, 0, 0], "size": {"x": 10, "y": 10}, "fillPaints": fills,
+        }});
+        for (k, v) in extra.as_object().unwrap() {
+            n[k] = v.clone();
+        }
+        n
+    };
+    let (red, green, blue) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    let mask = |kind: &str| {
+        node(
+            "RECTANGLE",
+            Some([1.0; 3]),
+            json!({"isMask": true, "maskType": kind}),
+        )
+    };
+    let multiply = || node("RECTANGLE", Some(green), json!({"blendMode": "MULTIPLY"}));
+    let group = |extra: Json, children: Vec<Json>| {
+        let mut g = node("GROUP", None, extra);
+        g["children"] = Json::Array(children);
+        g
+    };
+    let draw = |children: Vec<Json>| {
+        let mut all = vec![node("RECTANGLE", Some(red), json!({}))];
+        all.extend(children);
+        let frame = group(json!({"type": "FRAME"}), all);
+        let images = |_: &str| None;
+        let svg = Svg::new(&tree, &images).document(&frame, [0.0, 0.0, 10.0, 10.0], 1.0);
+        let p = pixmap(&svg).unwrap().pixel(5, 5).unwrap();
+        (svg, [p.red(), p.green(), p.blue(), p.alpha()])
+    };
+    let clip = || json!({"type": "FRAME", "clipsContent": true});
+    let solid = || node("RECTANGLE", Some(blue), json!({}));
+    let black = [0, 0, 0, 255];
+    // Green multiplied with the red behind is black; blended with an empty group it stays green.
+    for children in [
+        vec![mask("ALPHA"), multiply()],
+        vec![mask("LUMINANCE"), multiply()],
+        vec![mask("ALPHA"), group(json!({}), vec![multiply()])],
+        vec![group(clip(), vec![multiply()])],
+        vec![group(
+            clip(),
+            vec![mask("ALPHA"), group(clip(), vec![multiply()])],
+        )],
+        // Two under one mask, each over what the one before it left.
+        vec![mask("ALPHA"), multiply(), multiply()],
+    ] {
+        assert_eq!(draw(children).1, black);
+    }
+    // Under a half-transparent mask Figma draws half of the blended color.
+    let mut half = mask("ALPHA");
+    half["_r"]["fillPaints"][0]["opacity"] = json!(0.5);
+    let [r, g, b, a] = draw(vec![half.clone(), multiply()]).1;
+    assert!((127..=128).contains(&r) && [g, b, a] == [0, 0, 255]);
+    // A background blur in the export shares each child's markup and cuts what it covers.
+    let blur = json!({"id": "1:9", "type": "RECTANGLE", "_r": {
+        "m": [1, 0, 0, 1, 0, 0], "size": {"x": 2, "y": 2}, "fb": {"x": 0, "y": 0, "width": 2, "height": 2},
+        "effects": [{"type": "BACKGROUND_BLUR", "visible": true, "radius": 1}],
+    }});
+    assert_eq!(draw(vec![mask("ALPHA"), multiply(), blur.clone()]).1, black);
+    assert_eq!(draw(vec![multiply(), blur.clone()]).1, black);
+    assert_eq!(
+        draw(vec![group(clip(), vec![multiply()]), blur.clone()]).1,
+        black
+    );
+    let nested = group(clip(), vec![group(json!({}), vec![solid(), multiply()])]);
+    assert_eq!(draw(vec![mask("ALPHA"), nested, blur.clone()]).1, black);
+    // The drawing order holds: blue is over the blended layer, then under it.
+    assert_eq!(
+        draw(vec![mask("ALPHA"), multiply(), solid()]).1,
+        [0, 0, 255, 255]
+    );
+    assert_eq!(draw(vec![mask("ALPHA"), solid(), multiply()]).1, black);
+    // A container that isolates its layers keeps them to itself.
+    let isolated = |children| group(json!({"blendMode": "NORMAL"}), children);
+    for children in [
+        vec![mask("ALPHA"), isolated(vec![multiply()])],
+        vec![isolated(vec![mask("ALPHA"), multiply()])],
+        vec![isolated(vec![group(clip(), vec![multiply()])])],
+        vec![isolated(vec![multiply()])],
+    ] {
+        assert_eq!(draw(children).1, [0, 255, 0, 255]);
+    }
+    // Under a half-transparent mask a covered layer shows through only between pieces, and a
+    // layer that cannot blend makes none: a mode the renderer lacks, or opacity 0.
+    let yellow = || node("RECTANGLE", Some([1.0, 1.0, 0.0]), json!({}));
+    for extra in [
+        json!({"blendMode": "LINEAR_DODGE"}),
+        json!({"blendMode": "LINEAR_BURN"}),
+        json!({"blendMode": "MULTIPLY", "opacity": 0.0}),
+    ] {
+        let between = node("RECTANGLE", Some(green), extra);
+        let [r, g, b, a] = draw(vec![half.clone(), solid(), between, yellow()]).1;
+        assert!(r >= 254 && (127..=128).contains(&g) && [b, a] == [0, 255]);
+    }
+    // A mode drawn as Normal still keeps the layers in its container to itself.
+    let dodge = json!({"blendMode": "LINEAR_DODGE"});
+    let masked = vec![mask("ALPHA"), multiply()];
+    assert_eq!(draw(vec![group(dodge, masked)]).1, [0, 255, 0, 255]);
+    // A clip or mask in a frame that isolates and has drawn nothing yet stays one group; with
+    // a fill, the layer in it blends with that.
+    for isolating in [json!({"blendMode": "NORMAL"}), json!({"opacity": 0.99})] {
+        let mut frame = group(clip(), vec![solid(), multiply(), yellow()]);
+        for (k, v) in isolating.as_object().unwrap() {
+            frame[k] = v.clone();
+        }
+        let svg = draw(vec![frame.clone()]).0;
+        assert_eq!(svg.matches("<g clip-path=").count(), 1);
+        assert!(!svg.contains("isolation"));
+        let mut inside = frame.clone();
+        inside["clipsContent"] = json!(false);
+        inside["children"] = json!([mask("ALPHA"), solid(), multiply(), yellow()]);
+        assert_eq!(draw(vec![inside]).0.matches("<g mask=").count(), 1);
+        frame["_r"]["fillPaints"] =
+            json!([{"type": "SOLID", "color": {"r": 1, "g": 0, "b": 0, "a": 1}}]);
+        frame["children"] = json!([multiply()]);
+        let [r, g, b, a] = draw(vec![frame]).1;
+        assert!(r <= 3 && [g, b, a] == [0, 0, 255]);
+    }
+    // A frame's strokes stay above its blended layers when a mask further out takes it apart.
+    let mut stroked = group(json!({"type": "FRAME"}), vec![multiply()]);
+    stroked["_r"]["strokePaints"] =
+        json!([{"type": "SOLID", "color": {"r": 0, "g": 0, "b": 1, "a": 1}}]);
+    stroked["_r"]["strokeWeight"] = json!(20);
+    assert_eq!(draw(vec![mask("ALPHA"), stroked]).1, [0, 0, 255, 255]);
+    // What a blur has cut stays cut in the pieces a clip further out wraps.
+    let mut glass = blur.clone();
+    glass["_r"]["size"] = json!({"x": 10, "y": 10});
+    glass["_r"]["fb"] = json!({"x": 0, "y": 0, "width": 10, "height": 10});
+    let mut faint = multiply();
+    faint["_r"]["fillPaints"][0]["opacity"] = json!(0.5);
+    let images = |_: &str| None;
+    let alpha = |outer: Json| {
+        let frame = group(
+            outer,
+            vec![group(json!({}), vec![faint.clone(), glass.clone()])],
+        );
+        let svg = Svg::new(&tree, &images).document(&frame, [0.0, 0.0, 10.0, 10.0], 1.0);
+        pixmap(&svg).unwrap().pixel(5, 5).unwrap().alpha()
+    };
+    for outer in [json!({}), clip()] {
+        assert!((127..=128).contains(&alpha(outer)));
+    }
+    // Without a blended layer a mask stays one group.
+    let (svg, _) = draw(vec![
+        mask("ALPHA"),
+        solid(),
+        group(json!({}), vec![solid()]),
+    ]);
+    assert_eq!(svg.matches("<g mask=").count(), 1);
+}
+
+#[test]
+fn many_blended_layers_in_nested_clips_still_render_beside_background_blurs() {
+    use serde_json::json;
+    let tree = Tree {
+        nodes: Default::default(),
+        children: Default::default(),
+        blobs: Vec::new(),
+    };
+    let layer = |blend: &str, effects: Json| {
+        json!({"id": "1:2", "type": "RECTANGLE", "blendMode": blend, "_r": {
+            "m": [1, 0, 0, 1, 0, 0], "size": {"x": 10, "y": 10}, "effects": effects,
+            "fb": {"x": 0, "y": 0, "width": 10, "height": 10},
+            "fillPaints": [{"type": "SOLID", "color": {"r": 0, "g": 1, "b": 0, "a": 0.5}}],
+        }})
+    };
+    let frame = |children: Vec<Json>| {
+        json!({"id": "1:1", "type": "FRAME", "blendMode": "PASS_THROUGH", "clipsContent": true,
+            "_r": {"m": [1, 0, 0, 1, 0, 0], "size": {"x": 10, "y": 10}}, "children": children})
+    };
+    let mut children = vec![layer("MULTIPLY", Json::Null); 320];
+    for _ in 0..10 {
+        children = vec![frame(children)];
+    }
+    let blur = json!([{"type": "BACKGROUND_BLUR", "radius": 4}]);
+    children.extend(vec![layer("PASS_THROUGH", blur); 8]);
+    let images = |_: &str| None;
+    let svg = Svg::new(&tree, &images).document(&frame(children), [0.0, 0.0, 10.0, 10.0], 1.0);
+    assert!(pixmap(&svg).is_ok());
 }

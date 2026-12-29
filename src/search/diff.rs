@@ -23,7 +23,7 @@ use crate::expand::{Bounds, Expanded, json_bytes, kiwi_bytes};
 use crate::{Document, ErrorKind, FigError, Tree, guid_key, to_json};
 
 /// Bumped whenever a field list, facet or digest stream changes; cursors carry it.
-const VERSION: &str = "diff-v13";
+const VERSION: &str = "diff-v14";
 /// Estimated heap of an expanded size or transform built as JSON (a map of at most six numbers).
 const OWNED_BYTES: usize = 512;
 pub(crate) const FACETS: [&str; 5] = ["text", "layout", "appearance", "properties", "structure"];
@@ -84,6 +84,8 @@ pub(crate) const FIELDS: [&[&str]; 4] = [
         "borderBottomWeight",
         "borderLeftWeight",
         "dashPattern",
+        "strokeCap",
+        "arcData",
         "effects",
         "opacity",
         "blendMode",

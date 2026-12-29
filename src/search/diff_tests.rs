@@ -1171,6 +1171,33 @@ fn emitted_metadata_scopes_code_syntax_and_prototype_settings_are_properties() {
 }
 
 #[test]
+fn a_cap_only_and_an_arc_only_change_are_appearance_changes() {
+    let changed = |kind: &'static str, key: &'static str, old: K<'static>, new: K<'static>| {
+        let one = |value| doc(vec![node(10, Some(1), kind, "Shape", vec![(key, value)])]);
+        run(one(old), one(new))["frames"][0]["nodes"][0].take()
+    };
+    let cap = |name| K::Enum("StrokeCap", name);
+    let arc = |end| {
+        obj(vec![
+            ("startingAngle", K::Float(0.0)),
+            ("endingAngle", K::Float(end)),
+            ("innerRadius", K::Float(0.0)),
+        ])
+    };
+    for (key, n) in [
+        (
+            "strokeCap",
+            changed("LINE", "strokeCap", cap("NONE"), cap("ROUND")),
+        ),
+        ("arcData", changed("ELLIPSE", "arcData", arc(3.0), arc(2.0))),
+    ] {
+        assert_eq!(n["facets"], json!(["appearance"]), "{key}");
+        let fields: Vec<_> = n["fields"].as_object().unwrap().keys().collect();
+        assert_eq!(fields, [key]);
+    }
+}
+
+#[test]
 fn an_image_override_equal_to_the_main_fill_is_no_change() {
     let image = || {
         (

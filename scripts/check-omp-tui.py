@@ -17,13 +17,18 @@ import time
 bun, cli, plugin, binary, output_arg = sys.argv[1:]
 output = Path(output_arg).resolve()
 project = output / 'project 空白'
+# Some GitHub runners are EC2 hosts, where OMP assumes an instance role and selects a Bedrock model
+# (#289): the check waits for 'no-model'.
 environment = {'PATH': '/usr/bin:/bin', 'HOME': str(output / 'home'), 'TERM': 'xterm-256color',
+               'AWS_EC2_METADATA_DISABLED': 'true',
                'PI_CODING_AGENT_DIR': str(output / 'agent-tui'), 'FIGLENS_BIN': binary}
 pid, fd = pty.fork()
 if pid == 0:
     os.chdir(project)
     os.execve(bun, [bun, cli, '--no-extensions', '-e', plugin, '--no-skills', '--no-rules',
                    '--no-session', '--no-tools', '--no-lsp', '--no-title'], environment)
+# The caller's timeout sends SIGTERM: raise, so that the output is kept then too.
+signal.signal(signal.SIGTERM, lambda *_: sys.exit('Timed out'))
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 50, 140, 0, 0))
 raw = bytearray()
 steps = []
@@ -88,8 +93,12 @@ try:
     else:
         raise AssertionError('Native OMP review did not finish')
     print(json.dumps({'nativeDialogs': steps, 'completed': True}))
-except (AssertionError, RuntimeError):
+except BaseException:
     print(f'OMP wrote {len(raw)} bytes; steps done: {steps}; the end of its text:\n{last_output()}', file=sys.stderr)
+    # The caller deletes `output`; CI uploads this copy (#289).
+    kept = Path(__file__).resolve().parent.parent / 'samples/omp-tui-failure'
+    kept.mkdir(parents=True, exist_ok=True)
+    (kept / 'omp-tui.raw').write_bytes(raw)
     raise
 finally:
     (output / 'omp-tui.raw').write_bytes(raw)

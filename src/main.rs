@@ -139,7 +139,9 @@ usage:
   figlens nodes <file.fig> <node>              print a frame as the per-node object of a Figma REST
                                              nodes response: {document, components, componentSets,
                                              styles, schemaVersion, _figlens}; instances expanded,
-                                             fills/text/auto-layout, Dev Mode annotations and devStatus included
+                                             fills/text/auto-layout, Dev Mode annotations and devStatus included;
+                                             strokeDashes, strokeCap, arcData and exportSettings
+                                             only when not at their default
                      [--compact [--subtrees]] opt-in lossless style references; --subtrees also shares
                                              repeated templates with per-node ids and bounds;
                                              default REST shape unchanged

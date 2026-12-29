@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use serde_json::Value as Json;
 
 use crate::expand::{Vec2, abs_matrix, expand_instances, plugin_type, subtree};
+use crate::rest::is_full_ellipse;
 use crate::{Tree, guid_key};
 
 /// Size tolerance in pixels; the plugin reports rounded boxes.
@@ -19,7 +20,7 @@ pub struct Report {
 }
 
 /// Style and binding fields compared as normalized JSON; like fills, they are counted apart from structure.
-pub const FIELDS: [&str; 20] = [
+pub const FIELDS: [&str; 24] = [
     "blendMode",
     "effects",
     "rotation",
@@ -38,6 +39,10 @@ pub const FIELDS: [&str; 20] = [
     "layoutAlign",
     "componentPropertyDefinitions",
     "individualStrokeWeights",
+    "strokeDashes",
+    "strokeCap",
+    "exportSettings",
+    "arcData",
     "meta",
     "renderBounds",
 ];
@@ -354,6 +359,10 @@ pub fn compare(
             fields_diff(&mut props, "renderBounds").push(format!("{id} ours={ra} plugin={rb}"));
         }
         for field in &FIELDS[..FIELDS.len() - 2] {
+            // REST gives every ellipse `arcData`; `nodes` leaves out a plain full one.
+            if *field == "arcData" && n[*field].is_null() && is_full_ellipse(&o[*field]) {
+                continue;
+            }
             let (a, b) = (normalized(&n[*field]), normalized(&o[*field]));
             if a != b {
                 fields_diff(&mut props, field).push(format!("{id} ours={a} plugin={b}"));
@@ -457,6 +466,28 @@ mod tests {
         let mut metadata = original.clone();
         metadata["document"]["_figlens"] = json!({"semantics":{"verification":"different"}});
         assert!(compare(&tree, &metadata, "1:1").unwrap().diffs.is_empty());
+    }
+
+    #[test]
+    fn an_oracle_full_ellipse_arc_is_no_difference() {
+        use kiwi_schema::Value as K;
+        use serde_json::json;
+        let node = K::Object(
+            "Test",
+            kiwi_schema::Fields::from([("type", K::Enum("NodeType", "ELLIPSE"))]),
+        );
+        let tree = Tree {
+            nodes: HashMap::from([("1:1".into(), &node)]),
+            children: HashMap::new(),
+            blobs: Vec::new(),
+        };
+        let mut oracle = crate::rest::nodes(&tree, "1:1");
+        for (inner, clean) in [(0.0, true), (0.5, false)] {
+            oracle["document"]["arcData"] = json!({
+                "startingAngle": 0, "endingAngle": std::f32::consts::TAU, "innerRadius": inner });
+            let report = compare(&tree, &oracle, "1:1").unwrap();
+            assert_eq!(report.clean("arcData"), clean);
+        }
     }
 
     #[test]
