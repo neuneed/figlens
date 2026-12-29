@@ -3,6 +3,11 @@
 //! Paths come straight from the `.fig`: shapes carry `fillGeometry` / `strokeGeometry` and text
 //! carries glyph outlines, all as command blobs, so no font files are needed. Everything is
 //! written in page coordinates; the SVG's viewBox picks the region.
+//!
+//! Raster outputs and prepared source images are bounded to [`MAX_RENDER_PIXELS`] before any
+//! bitmap allocation or pixel decode. Source images are checked from their headers without
+//! decoding; unreadable headers keep the existing missing/unsupported behavior. Pure SVG output
+//! that allocates no bitmap is not restricted by the raster budget.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -13,6 +18,68 @@ use serde_json::Value as Json;
 
 use crate::Tree;
 use crate::expand::{Mat, Vec2};
+
+/// Maximum pixels for one raster output or one prepared source image: 33,554,432 pixels
+/// (128 MiB RGBA). There is no cumulative limit across source images.
+pub const MAX_RENDER_PIXELS: u64 = 33_554_432;
+
+/// Checked raster output size for an export after `scale`/`maxSize`.
+pub(crate) fn checked_pixel_size(
+    width: f64,
+    height: f64,
+    what: &str,
+) -> Result<(u32, u32), String> {
+    checked_pixel_size_suggesting(
+        width,
+        height,
+        what,
+        "reduce scale, maxSize or the exported bounds",
+        "reduce scale or export a smaller node",
+        "reduce scale or maxSize, or export a smaller node",
+    )
+}
+
+/// Checked raster output size for a bundle composite or reference, which have no scale options.
+pub(crate) fn checked_bundle_pixel_size(
+    width: f64,
+    height: f64,
+    what: &str,
+) -> Result<(u32, u32), String> {
+    const ADVICE: &str = "choose a smaller node or narrower scope";
+    checked_pixel_size_suggesting(width, height, what, ADVICE, ADVICE, ADVICE)
+}
+
+fn checked_pixel_size_suggesting(
+    width: f64,
+    height: f64,
+    what: &str,
+    too_large: &str,
+    overflow: &str,
+    over_budget: &str,
+) -> Result<(u32, u32), String> {
+    if !width.is_finite() || !height.is_finite() || width < 0.0 || height < 0.0 {
+        return Err(format!("{what} has invalid dimensions {width}x{height}"));
+    }
+    let px = |len: f64| (len - 1e-3).ceil().max(1.0);
+    let (w, h) = (px(width), px(height));
+    if w > u32::MAX as f64 || h > u32::MAX as f64 {
+        return Err(format!(
+            "{what} is too large ({w}x{h} px) for a raster image, over the {MAX_RENDER_PIXELS}-pixel render budget; {too_large}"
+        ));
+    }
+    let (wu, hu) = (w as u64, h as u64);
+    let pixels = wu.checked_mul(hu).ok_or_else(|| {
+        format!(
+            "{what} ({wu}x{hu} px) overflows the {MAX_RENDER_PIXELS}-pixel render budget; {overflow}"
+        )
+    })?;
+    if pixels > MAX_RENDER_PIXELS {
+        return Err(format!(
+            "{what} is {wu}x{hu} px ({pixels} pixels), over the {MAX_RENDER_PIXELS}-pixel render budget; {over_budget}"
+        ));
+    }
+    Ok((wu as u32, hu as u32))
+}
 
 /// Expanded render input and original image bytes for one selected export node.
 pub(crate) struct Prepared {
@@ -25,6 +92,7 @@ impl Prepared {
     pub fn new(tree: &Tree, fig: &Path, id: &str) -> Result<Self, Box<dyn Error>> {
         let document = crate::rest::resolve_render_nodes(tree, id)?;
         let images = images(fig, &document["document"])?;
+        check_source_images(&images)?;
         Ok(Self { document, images })
     }
 
@@ -38,6 +106,7 @@ impl Prepared {
         } else {
             read_images(crate::open_zip_bytes(bytes)?, refs)?
         };
+        check_source_images(&images)?;
         Ok(Self { document, images })
     }
 
@@ -828,8 +897,246 @@ pub fn box_bounds(n: &Json) -> Option<Rect> {
 
 /// Pixel size from the encoded image header, without decoding the image.
 fn image_size(b: &[u8]) -> Option<(f64, f64)> {
+    let (w, h) = image_header_size(b)?;
+    Some((w as f64, h as f64))
+}
+
+/// Header dimensions as numbers, bounded by the already capped source bytes; no pixel decode.
+/// WebP carries its decoded frame separately from the available outer canvas; see
+/// [`webp_image_size`].
+fn image_header_size(b: &[u8]) -> Option<(u64, u64)> {
+    if media_type(b) == "image/webp" {
+        return webp_image_size(b);
+    }
     let size = imagesize::blob_size(b).ok()?;
-    (size.width > 0 && size.height > 0).then_some((size.width as f64, size.height as f64))
+    (size.width > 0 && size.height > 0).then_some((size.width as u64, size.height as u64))
+}
+
+fn le24(bytes: &[u8]) -> Option<u32> {
+    Some(
+        u32::from(*bytes.first()?)
+            | (u32::from(*bytes.get(1)?) << 8)
+            | (u32::from(*bytes.get(2)?) << 16),
+    )
+}
+
+fn le32(bytes: &[u8]) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?))
+}
+
+fn larger_pixels(a: (u64, u64), b: (u64, u64)) -> (u64, u64) {
+    if b.0.saturating_mul(b.1) > a.0.saturating_mul(a.1) {
+        b
+    } else {
+        a
+    }
+}
+
+/// Bounded WebP header dimensions for the raster the decoded image will allocate. An extended
+/// WebP (VP8X) canvas can be smaller than the VP8/VP8L frame inside it; image-webp decodes that
+/// frame before checking it against the canvas, allocating from the frame header first. Return
+/// the largest readable canvas/frame dimensions; unreadable or truncated metadata keeps the
+/// existing skipped/missing behavior instead of failing.
+fn webp_image_size(b: &[u8]) -> Option<(u64, u64)> {
+    let tag = b.get(12..16)?;
+    if tag == b"VP8 ".as_slice() {
+        return webp_vp8_size(b.get(20..)?);
+    }
+    if tag == b"VP8L".as_slice() {
+        return webp_vp8l_size(b.get(20..)?);
+    }
+    if tag != b"VP8X".as_slice() {
+        return None;
+    }
+    let header = b.get(20..30)?;
+    let canvas_w = u64::from(le24(&header[4..7])?) + 1;
+    let canvas_h = u64::from(le24(&header[7..10])?) + 1;
+    let mut best = (canvas_w, canvas_h);
+    let animation = header[0] & 0b0000_0010 != 0;
+    let riff_size = le32(b.get(4..8)?)? as usize;
+    let chunk_size = le32(b.get(16..20)?)? as usize;
+    // image-webp reads the 10-byte extended header and then scans from
+    // `start + rounded chunk_size` (start is 20), even for a short declared VP8X chunk.
+    let Some(mut pos) = chunk_size
+        .checked_add(chunk_size & 1)
+        .and_then(|end| 20usize.checked_add(end))
+    else {
+        return Some(best);
+    };
+    let max_position = pos.saturating_add(riff_size.saturating_sub(12));
+    let mut top_vp8 = None;
+    let mut top_vp8l = None;
+    let mut first_anmf = None;
+    while pos < max_position && pos.checked_add(8).is_some_and(|end| end <= b.len()) {
+        let fourcc = &b[pos..pos + 4];
+        let size = le32(&b[pos + 4..pos + 8])? as usize;
+        let start = pos + 8;
+        // image-webp's ANMF frame reader is bounded by the declared ANMF payload; its ALPH
+        // guard ignores padding, so the next frame header can use the ANMF chunk's one-byte
+        // RIFF padding, but never unrelated chunks that follow the ANMF chunk.
+        let end = if fourcc == b"ANMF".as_slice() {
+            start
+                .saturating_add(size)
+                .saturating_add(size & 1)
+                .min(b.len())
+        } else {
+            start.saturating_add(size).min(b.len())
+        };
+        let payload = &b[start..end];
+        if fourcc == b"ANMF".as_slice() {
+            if first_anmf.is_none() {
+                first_anmf = Some((payload, size));
+                if animation {
+                    break;
+                }
+            }
+        } else if !animation {
+            if fourcc == b"VP8 ".as_slice() && top_vp8.is_none() {
+                top_vp8 = Some(payload);
+            } else if fourcc == b"VP8L".as_slice() && top_vp8l.is_none() {
+                top_vp8l = Some(payload);
+            }
+        }
+        let Some(next) = start
+            .checked_add(size)
+            .and_then(|n| n.checked_add(size & 1))
+        else {
+            break;
+        };
+        if next <= pos || next > b.len() {
+            break;
+        }
+        pos = next;
+    }
+    if !animation {
+        if let Some(size) = top_vp8l.and_then(webp_vp8l_size) {
+            best = larger_pixels(best, size);
+        }
+        if let Some(size) = top_vp8.and_then(webp_vp8_size) {
+            best = larger_pixels(best, size);
+        }
+    }
+    if let Some(size) =
+        first_anmf.and_then(|(payload, anmf_size)| webp_anmf_size(payload, anmf_size))
+    {
+        best = larger_pixels(best, size);
+    }
+    Some(best)
+}
+
+/// VP8 keyframe bitstream dimensions, matching image-webp's header before it allocates planes.
+fn webp_vp8_size(data: &[u8]) -> Option<(u64, u64)> {
+    if data.len() < 10 || data[0] & 1 != 0 || !matches!(&data[3..6], [0x9d, 0x01, 0x2a]) {
+        return None;
+    }
+    let w = u64::from(u16::from_le_bytes([data[6], data[7]]) & 0x3FFF);
+    let h = u64::from(u16::from_le_bytes([data[8], data[9]]) & 0x3FFF);
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// VP8L bitstream dimensions after its signature and version check.
+fn webp_vp8l_size(data: &[u8]) -> Option<(u64, u64)> {
+    if data.len() < 5 || data[0] != 0x2f {
+        return None;
+    }
+    let header = le32(&data[1..5])?;
+    if header >> 29 != 0 {
+        return None;
+    }
+    Some((
+        u64::from(header & 0x3FFF) + 1,
+        u64::from((header >> 14) & 0x3FFF) + 1,
+    ))
+}
+
+/// One RIFF subchunk inside an ANMF payload, and the offset after its padded payload.
+fn webp_subchunk(data: &[u8], pos: usize) -> Option<(&[u8], &[u8], usize, usize)> {
+    let header = data.get(pos..pos.checked_add(8)?)?;
+    let size = le32(&header[4..8])? as usize;
+    let start = pos + 8;
+    let end = start.saturating_add(size).min(data.len());
+    let next = start.checked_add(size)?.checked_add(size & 1)?;
+    Some((&header[..4], &data[start..end], next, size))
+}
+
+/// First-frame dimensions of an ANMF payload: its frame header plus the VP8/VP8L bitstream it
+/// decodes. After ALPH, image-webp feeds the next chunk's payload to vp8 without checking its
+/// fourcc, so the next subchunk is parsed as VP8 regardless of its tag.
+fn webp_anmf_size(payload: &[u8], anmf_size: usize) -> Option<(u64, u64)> {
+    if anmf_size < 32 || payload.len() < 16 {
+        return None;
+    }
+    let width = u64::from(le24(&payload[6..9])?) + 1;
+    let height = u64::from(le24(&payload[9..12])?) + 1;
+    let mut best = (width, height);
+    let Some((fourcc, data, next, size)) = webp_subchunk(payload, 16) else {
+        return Some(best);
+    };
+    if size.saturating_add(size & 1).saturating_add(24) > anmf_size {
+        return Some(best);
+    }
+    if fourcc == b"ALPH".as_slice() {
+        if size.saturating_add(size & 1).saturating_add(32) > anmf_size {
+            return Some(best);
+        }
+        let Some((_, data, _, next_size)) = webp_subchunk(payload, next) else {
+            return Some(best);
+        };
+        if size.saturating_add(next_size).saturating_add(32) > anmf_size {
+            return Some(best);
+        }
+        if let Some(size) = webp_vp8_size(data) {
+            best = larger_pixels(best, size);
+        }
+    } else if fourcc == b"VP8 ".as_slice()
+        && let Some(size) = webp_vp8_size(data)
+    {
+        best = larger_pixels(best, size);
+    } else if fourcc == b"VP8L".as_slice()
+        && let Some(size) = webp_vp8l_size(data)
+    {
+        best = larger_pixels(best, size);
+    }
+    Some(best)
+}
+
+/// Header dimensions for a raster format the renderer embeds and decodes. Unknown formats and
+/// unreadable headers return `None`, preserving the existing data and missing-image behavior.
+fn raster_image_size(b: &[u8]) -> Option<(u64, u64)> {
+    if !matches!(
+        media_type(b),
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    ) {
+        return None;
+    }
+    image_header_size(b)
+}
+
+/// Check one source image before it can be decoded into a bitmap. Unreadable or unsupported
+/// headers are left to the existing renderer and missing-asset paths.
+fn check_source_image(key: &str, bytes: &[u8]) -> Result<(), String> {
+    let Some((w, h)) = raster_image_size(bytes) else {
+        return Ok(());
+    };
+    let pixels = w.saturating_mul(h);
+    if pixels > MAX_RENDER_PIXELS {
+        return Err(format!(
+            "embedded image {key} is {w}x{h} px ({pixels} pixels), over the {MAX_RENDER_PIXELS}-pixel render budget; use a smaller image or export a smaller node"
+        ));
+    }
+    Ok(())
+}
+
+/// Each source image is limited separately; there is no cumulative source-image pixel budget.
+fn check_source_images(images: &HashMap<String, Vec<u8>>) -> Result<(), Box<dyn Error>> {
+    let mut keys: Vec<&String> = images.keys().collect();
+    keys.sort();
+    for key in keys {
+        if let Err(error) = check_source_image(key, &images[key]) {
+            return Err(error.into());
+        }
+    }
+    Ok(())
 }
 
 /// Half the size, each pixel the mean of a 2x2 block (premultiplied, so edges stay right).
@@ -1064,9 +1371,13 @@ impl<'t, 'a> Svg<'t, 'a> {
     // shortcut: only PNGs are downscaled; decode JPEGs too if photos alias.
     /// The image halved while it stays at least `covered` device pixels, and the halving count.
     fn mip(&mut self, hash: &str, bytes: Vec<u8>, covered: (f64, f64)) -> (Vec<u8>, u32) {
-        let Some((w, h)) = image_size(&bytes).filter(|_| self.mips.is_some()) else {
+        let Some((w, h)) = raster_image_size(&bytes).filter(|_| self.mips.is_some()) else {
             return (bytes, 0);
         };
+        if w.saturating_mul(h) > MAX_RENDER_PIXELS {
+            return (bytes, 0);
+        }
+        let (w, h) = (w as f64, h as f64);
         let k = (w / covered.0).min(h / covered.1);
         let levels = if k >= 2.0 { k.log2().floor() as u32 } else { 0 };
         if levels == 0 {
@@ -2266,6 +2577,19 @@ pub fn pixmap(svg: &str) -> Result<resvg::tiny_skia::Pixmap, String> {
     options.image_href_resolver.resolve_string = Box::new(|_, _| None);
     let tree = resvg::usvg::Tree::from_str(svg, &options).map_err(|e| e.to_string())?;
     let size = tree.size().to_int_size();
+    if size.width() == 0 || size.height() == 0 {
+        return Err("empty image".into());
+    }
+    checked_pixel_size(
+        f64::from(size.width()),
+        f64::from(size.height()),
+        "raster image",
+    )?;
+    // Recheck embedded raster dimensions before resvg decodes them. usvg only keeps images
+    // whose headers imagesize could read; unreadable headers were skipped without a failure.
+    let mut embedded = Ok(());
+    check_pixmap_images(tree.root(), &mut embedded);
+    embedded?;
     let mut pixmap =
         resvg::tiny_skia::Pixmap::new(size.width(), size.height()).ok_or("empty image")?;
     let s = |v: u32, f: f32| v as f32 / f;
@@ -2275,6 +2599,38 @@ pub fn pixmap(svg: &str) -> Result<resvg::tiny_skia::Pixmap, String> {
     );
     resvg::render(&tree, transform, &mut pixmap.as_mut());
     Ok(pixmap)
+}
+
+/// Checks every raster image reachable from `group` (including patterns, masks and filters)
+/// against the pixel budget before resvg decodes it.
+fn check_pixmap_images(group: &resvg::usvg::Group, result: &mut Result<(), String>) {
+    if result.is_err() {
+        return;
+    }
+    for node in group.children() {
+        match node {
+            resvg::usvg::Node::Group(group) => check_pixmap_images(group, result),
+            resvg::usvg::Node::Image(image) => match image.kind() {
+                resvg::usvg::ImageKind::PNG(bytes)
+                | resvg::usvg::ImageKind::JPEG(bytes)
+                | resvg::usvg::ImageKind::GIF(bytes)
+                | resvg::usvg::ImageKind::WEBP(bytes) => {
+                    if let Some((w, h)) = image_header_size(bytes) {
+                        let pixels = w.saturating_mul(h);
+                        if pixels > MAX_RENDER_PIXELS {
+                            *result = Err(format!(
+                                "embedded image is {w}x{h} px ({pixels} pixels), over the {MAX_RENDER_PIXELS}-pixel render budget; reduce scale or maxSize, or export a smaller node"
+                            ));
+                            return;
+                        }
+                    }
+                }
+                resvg::usvg::ImageKind::SVG(tree) => check_pixmap_images(tree.root(), result),
+            },
+            _ => {}
+        }
+        node.subroots(|subroot| check_pixmap_images(subroot, result));
+    }
 }
 
 /// Layout box from a REST node (`absoluteBoundingBox`).

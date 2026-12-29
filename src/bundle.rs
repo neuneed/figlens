@@ -265,6 +265,12 @@ pub fn write_with_states(
     let area = render::export_area(rendered).ok_or_else(|| crate::FigError::new(crate::ErrorKind::UnsupportedNode, format!(
         "node {root} is unsupported for bundle: no drawable bounds; inspect the node and select a sized drawable layer"
     )))?;
+    // An oversized reference is not a missing asset: the bundle itself fails before rendering.
+    render::checked_bundle_pixel_size(
+        area[2] - area[0],
+        area[3] - area[1],
+        &format!("bundle reference for node {root}"),
+    )?;
     let (renders, reference) = rayon::join(
         || {
             plan.composites
@@ -275,6 +281,11 @@ pub fn write_with_states(
                         render::render_bounds(n)
                             .ok_or_else(|| "nothing to render".to_owned())
                             .and_then(|area| {
+                                render::checked_bundle_pixel_size(
+                                    (area[2] - area[0]) * 2.0,
+                                    (area[3] - area[1]) * 2.0,
+                                    &format!("bundle composite {id} at 2x"),
+                                )?;
                                 let (svg, left_out) = Svg::new(tree, &lookup)
                                     .for_raster()
                                     .document_reporting(n, area, 2.0);
@@ -987,6 +998,267 @@ mod tests {
                 vectors: vec!["3".into()],
                 composites: vec!["6".into()],
             }
+        );
+    }
+
+    #[test]
+    fn composite_budget_failure_is_missing_but_reference_failure_stops_the_bundle() {
+        use kiwi_schema::Value as K;
+        use std::collections::HashMap;
+        use std::fs::File;
+        use std::io::Write;
+        let obj = |fields: Vec<(&'static str, K<'static>)>| {
+            K::Object("Test", fields.into_iter().collect())
+        };
+        let size =
+            |width: f32, height: f32| obj(vec![("x", K::Float(width)), ("y", K::Float(height))]);
+        let frame = obj(vec![
+            ("type", K::Enum("NodeType", "FRAME")),
+            ("name", K::String("Example".into())),
+            ("size", size(16.0, 16.0)),
+        ]);
+        let image_paint = K::Array(vec![
+            obj(vec![
+                ("type", K::Enum("PaintType", "NOISE")),
+                ("visible", K::Bool(true)),
+                ("opacity", K::Float(1.0)),
+                ("blendMode", K::Enum("BlendMode", "NORMAL")),
+            ]),
+            obj(vec![
+                ("type", K::Enum("PaintType", "IMAGE")),
+                ("image", obj(vec![("hash", K::String("present".into()))])),
+                ("visible", K::Bool(false)),
+                ("opacity", K::Float(1.0)),
+                ("blendMode", K::Enum("BlendMode", "NORMAL")),
+            ]),
+        ]);
+        let huge_composite = obj(vec![
+            ("type", K::Enum("NodeType", "RECTANGLE")),
+            ("name", K::String("Huge composite".into())),
+            ("size", size(2900.0, 2900.0)),
+            ("fillPaints", image_paint),
+            ("blendMode", K::Enum("BlendMode", "MULTIPLY")),
+        ]);
+        let tree = Tree {
+            nodes: HashMap::from([("1:1".into(), &frame), ("1:2".into(), &huge_composite)]),
+            children: HashMap::from([("1:1".into(), vec!["1:2".into()])]),
+            blobs: Vec::new(),
+        };
+        let dir = crate::test_support::TestDir::new();
+        let fig = dir.join("input.fig");
+        let png = crate::render::png(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2" fill="red"/></svg>"#,
+        )
+        .unwrap();
+        let mut zip = zip::ZipWriter::new(File::create(&fig).unwrap());
+        zip.start_file("images/present", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&png).unwrap();
+        zip.finish().unwrap();
+        let out = dir.join("bundle.zip");
+        let warnings = write(&tree, &fig, None, None, None, "1:1", &out).unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("Missing asset render:1:2")),
+            "{warnings:?}"
+        );
+        let mut archive = crate::open_zip(&out).unwrap();
+        let missing: Json =
+            serde_json::from_reader(archive.by_name("missing-assets.json").unwrap()).unwrap();
+        assert_eq!(missing[0]["key"], "render:1:2");
+        assert_eq!(missing[0]["nodeId"], "1:2");
+        let composite_error = missing[0]["error"].as_str().unwrap();
+        assert!(archive.by_name("references/screen.png").is_ok());
+
+        // An oversized reference is not a missing asset: the bundle itself fails.
+        let huge_frame = obj(vec![
+            ("type", K::Enum("NodeType", "FRAME")),
+            ("name", K::String("Huge reference".into())),
+            ("size", size(20_000.0, 20_000.0)),
+        ]);
+        let huge_tree = Tree {
+            nodes: HashMap::from([("1:1".into(), &huge_frame)]),
+            children: HashMap::new(),
+            blobs: Vec::new(),
+        };
+        let huge_out = dir.join("huge.zip");
+        let previous = b"existing bundle output";
+        std::fs::write(&huge_out, previous).unwrap();
+        let error = write(
+            &huge_tree,
+            &dir.join("unused.fig"),
+            None,
+            None,
+            None,
+            "1:1",
+            &huge_out,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("bundle reference for node 1:1"), "{error}");
+        // A failed bundle must leave an existing output file untouched.
+        assert_eq!(std::fs::read(&huge_out).unwrap(), previous);
+        // Both 2x composite (missing asset) and 1x reference (bundle failure) tell the caller
+        // to shrink the node or scope; bundle takes no scale/maxSize arguments.
+        let advised = |error: &str| {
+            error.contains("render budget")
+                && error.contains("smaller node or narrower scope")
+                && !error.contains("scale")
+                && !error.contains("maxSize")
+        };
+        assert!(
+            advised(composite_error) && advised(&error),
+            "2x composite: {composite_error}\n1x reference: {error}"
+        );
+    }
+
+    #[test]
+    fn bundle_accepts_individually_valid_source_images_without_a_cumulative_limit() {
+        use kiwi_schema::Value as K;
+        use std::collections::HashMap;
+        use std::fs::File;
+        use std::io::{Read, Write};
+        let obj = |fields: Vec<(&'static str, K<'static>)>| {
+            K::Object("Test", fields.into_iter().collect())
+        };
+        let size =
+            |width: f32, height: f32| obj(vec![("x", K::Float(width)), ("y", K::Float(height))]);
+        let image_paint = |hash: &str| {
+            obj(vec![
+                ("type", K::Enum("PaintType", "IMAGE")),
+                ("image", obj(vec![("hash", K::String(hash.to_owned()))])),
+            ])
+        };
+        let png_header = |width: u32, height: u32| {
+            let mut png = vec![
+                0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+            ];
+            png.extend_from_slice(&width.to_be_bytes());
+            png.extend_from_slice(&height.to_be_bytes());
+            png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+            png
+        };
+        let normal = crate::render::png(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4" fill="red"/></svg>"#,
+        )
+        .unwrap();
+        let bad = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut truncated = normal.clone();
+        truncated.truncate(24);
+        let bad_webp = b"RIFF\0\0\0\0WEBP".to_vec();
+        let mut truncated_webp = vec![0u8; 24];
+        truncated_webp[0..4].copy_from_slice(b"RIFF");
+        truncated_webp[8..12].copy_from_slice(b"WEBP");
+        truncated_webp[12..16].copy_from_slice(b"VP8X");
+        // Each large header is under 33,554,432 pixels; together they exceed it.
+        let big_a = png_header(4096, 4097);
+        let big_b = png_header(4097, 4096);
+        let frame = obj(vec![
+            ("type", K::Enum("NodeType", "FRAME")),
+            ("name", K::String("Frame".into())),
+            ("size", size(8.0, 8.0)),
+            (
+                "fillPaints",
+                K::Array(vec![
+                    image_paint("bad"),
+                    image_paint("truncated"),
+                    image_paint("bad_webp"),
+                    image_paint("truncated_webp"),
+                    image_paint("normal"),
+                ]),
+            ),
+        ]);
+        let hidden = |name: &str, hash: &str| {
+            obj(vec![
+                ("type", K::Enum("NodeType", "RECTANGLE")),
+                ("name", K::String(name.to_owned())),
+                ("size", size(4.0, 4.0)),
+                ("visible", K::Bool(false)),
+                ("fillPaints", K::Array(vec![image_paint(hash)])),
+            ])
+        };
+        let hidden_a = hidden("Big A", "big_a");
+        let hidden_b = hidden("Big B", "big_b");
+        let tree = Tree {
+            nodes: HashMap::from([
+                ("1:1".into(), &frame),
+                ("1:2".into(), &hidden_a),
+                ("1:3".into(), &hidden_b),
+            ]),
+            children: HashMap::from([("1:1".into(), vec!["1:2".into(), "1:3".into()])]),
+            blobs: Vec::new(),
+        };
+        let dir = crate::test_support::TestDir::new();
+        let fig = dir.join("input.fig");
+        let mut zip = zip::ZipWriter::new(File::create(&fig).unwrap());
+        for (hash, bytes) in [
+            ("bad", &bad),
+            ("truncated", &truncated),
+            ("bad_webp", &bad_webp),
+            ("truncated_webp", &truncated_webp),
+            ("normal", &normal),
+            ("big_a", &big_a),
+            ("big_b", &big_b),
+        ] {
+            zip.start_file(
+                format!("images/{hash}"),
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+        let out = dir.join("bundle.zip");
+        let warnings = write(&tree, &fig, None, None, None, "1:1", &out).unwrap();
+        assert!(
+            !warnings.iter().any(|w| w.contains("Missing asset")),
+            "{warnings:?}"
+        );
+        let mut archive = crate::open_zip(&out).unwrap();
+        let missing: Json =
+            serde_json::from_reader(archive.by_name("missing-assets.json").unwrap()).unwrap();
+        assert_eq!(missing, json!([]));
+        let assets: Json =
+            serde_json::from_reader(archive.by_name("assets.json").unwrap()).unwrap();
+        let assets = assets.as_array().unwrap();
+        let path_of = |key: &str| {
+            assets
+                .iter()
+                .find(|asset| asset["key"] == key)
+                .and_then(|asset| asset["path"].as_str())
+                .unwrap_or_else(|| panic!("missing asset entry for {key}: {assets:?}"))
+                .to_owned()
+        };
+        for (key, expected) in [
+            ("bad", &bad),
+            ("truncated", &truncated),
+            ("bad_webp", &bad_webp),
+            ("truncated_webp", &truncated_webp),
+            ("normal", &normal),
+            ("big_a", &big_a),
+            ("big_b", &big_b),
+        ] {
+            let path = path_of(key);
+            let mut bytes = Vec::new();
+            archive
+                .by_name(&path)
+                .unwrap()
+                .read_to_end(&mut bytes)
+                .unwrap();
+            assert_eq!(&bytes, expected, "{key}");
+        }
+        let mut reference = Vec::new();
+        archive
+            .by_name("references/screen.png")
+            .unwrap()
+            .read_to_end(&mut reference)
+            .unwrap();
+        let rendered = resvg::tiny_skia::Pixmap::decode_png(&reference).unwrap();
+        let pixel = rendered.pixel(4, 4).unwrap();
+        assert!(
+            pixel.red() > 250 && pixel.green() < 5 && pixel.blue() < 5,
+            "{pixel:?}"
         );
     }
 

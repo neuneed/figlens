@@ -164,6 +164,11 @@ usage:
   figlens bundle <file.fig> <node> <out.zip> [--states] [--hash-source]
                                              write a design bundle for a frame: nodes, variables,
                                              image/SVG assets, reference render and context.md, in one zip;
+                                             each source image, 2x composite and the 1x reference is
+                                             limited to 33,554,432 pixels (no cumulative source-image limit;
+                                             pure SVG assets are not raster-bounded); an over-budget
+                                             composite becomes a missing asset, an over-budget reference
+                                             fails the bundle; choose a smaller node or narrower scope;
                                              prints {nodeId,path,warnings}
   figlens bundle ... --file-key KEY --name N   set the manifest's file key and frame name;
                                              --states adds related variants and evidence gaps to the bundle;
@@ -180,6 +185,10 @@ usage:
           [--max-kb N] [--max-size N] [--match-dir DIR] [--hide ID[,ID...]]
                                             render a node to out.png|jpg|webp|avif|svg (default 1x,
                                              quality 80); SVG keeps vectors, scale/quality do not apply;
+                                             raster output (after --scale/--max-size) and each prepared
+                                             source image are limited to 33,554,432 pixels (no cumulative
+                                             source-image limit; pure SVG canvas is not raster-bounded);
+                                             over-budget rasters fail with sizing advice;
                                              PNGs up to 4,194,304 pixels are losslessly optimized;
                                              keeps original encoding unless smaller; larger PNGs unchanged;
                                              --max-kb lowers lossy quality until it fits;

@@ -366,6 +366,605 @@ fn preparation_selects_an_expanded_sublayer_and_only_loads_its_images() {
 }
 
 #[test]
+fn prepared_source_image_limits_are_per_image_and_not_cumulative() {
+    use kiwi_schema::Value;
+    use std::io::Write;
+    let obj = |fields: Vec<(&'static str, Value<'static>)>| {
+        Value::Object("Test", fields.into_iter().collect())
+    };
+    let png_header = |width: u32, height: u32| {
+        let mut png = vec![
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+        ];
+        png.extend_from_slice(&width.to_be_bytes());
+        png.extend_from_slice(&height.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        png
+    };
+    let check = |images: &[(&str, Vec<u8>)]| {
+        let paints = images
+            .iter()
+            .map(|(hash, _)| {
+                obj(vec![
+                    ("type", Value::Enum("PaintType", "IMAGE")),
+                    (
+                        "image",
+                        obj(vec![("hash", Value::String((*hash).to_owned()))]),
+                    ),
+                ])
+            })
+            .collect();
+        let node = obj(vec![
+            ("type", Value::Enum("NodeType", "RECTANGLE")),
+            (
+                "size",
+                obj(vec![("x", Value::Float(10.0)), ("y", Value::Float(10.0))]),
+            ),
+            ("fillPaints", Value::Array(paints)),
+        ]);
+        let tree = Tree {
+            nodes: HashMap::from([("1:1".into(), &node)]),
+            children: HashMap::new(),
+            blobs: Vec::new(),
+        };
+        let dir = crate::test_support::TestDir::new();
+        let path = dir.join("input.fig");
+        let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+        for (hash, bytes) in images {
+            zip.start_file(
+                format!("images/{hash}"),
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+        let snapshot = std::fs::read(&path).unwrap();
+        let via_file = Prepared::new(&tree, &path, "1:1")
+            .map(|p| p.images.keys().cloned().collect::<Vec<_>>());
+        let via_snapshot = Prepared::from_snapshot(&tree, &snapshot, "1:1")
+            .map(|p| p.images.keys().cloned().collect::<Vec<_>>());
+        (via_file, via_snapshot)
+    };
+
+    // Exactly 8192 x 4096 = 33,554,432 pixels is accepted by both Prepared inputs.
+    let (file, snapshot) = check(&[("exact", png_header(8192, 4096))]);
+    assert_eq!(file.unwrap(), ["exact"]);
+    assert_eq!(snapshot.unwrap(), ["exact"]);
+
+    // One pixel more is over the single-image limit on both inputs.
+    let (file, snapshot) = check(&[("over", png_header(8192, 4097))]);
+    for error in [
+        file.unwrap_err().to_string(),
+        snapshot.unwrap_err().to_string(),
+    ] {
+        assert!(
+            error.contains("8192x4097") && error.contains("render budget"),
+            "{error}"
+        );
+    }
+
+    // Two images each under the limit are accepted together even though their total exceeds it.
+    let half = png_header(4096, 4097);
+    let (file, snapshot) = check(&[("first", half.clone()), ("second", half)]);
+    let mut keys = file.unwrap();
+    keys.sort();
+    assert_eq!(keys, ["first", "second"]);
+    let mut keys = snapshot.unwrap();
+    keys.sort();
+    assert_eq!(keys, ["first", "second"]);
+
+    // An unreadable header is not a budget failure and keeps its bytes on both inputs.
+    let (file, snapshot) = check(&[("bad", b"\x89PNG\r\n\x1a\n".to_vec())]);
+    assert_eq!(file.unwrap(), ["bad"]);
+    assert_eq!(snapshot.unwrap(), ["bad"]);
+
+    // The same fallback applies to a truncated WebP container header.
+    let (file, snapshot) = check(&[("bad-webp", b"RIFF\0\0\0\0WEBP".to_vec())]);
+    assert_eq!(file.unwrap(), ["bad-webp"]);
+    assert_eq!(snapshot.unwrap(), ["bad-webp"]);
+}
+
+#[test]
+fn pixel_budget_checks_raster_outputs_and_embedded_headers_before_decoding() {
+    assert_eq!(
+        checked_pixel_size(8192.0, 4096.0, "test").unwrap(),
+        (8192, 4096)
+    );
+    assert_eq!(
+        checked_pixel_size(65536.0, 512.0, "test").unwrap(),
+        (65536, 512)
+    );
+    let error = checked_pixel_size(8192.0, 4097.0, "test").unwrap_err();
+    assert!(
+        error.contains("8192x4097") && error.contains("render budget"),
+        "{error}"
+    );
+    for (width, height) in [
+        (f64::NAN, 1.0),
+        (1.0, f64::INFINITY),
+        (f64::NEG_INFINITY, 1.0),
+        (-1.0, 1.0),
+        (u32::MAX as f64 + 1.0, 1.0),
+        (1.0, u32::MAX as f64 + 1.0),
+        (f64::MAX, f64::MAX),
+    ] {
+        assert!(
+            checked_pixel_size(width, height, "test").is_err(),
+            "{width}x{height}"
+        );
+    }
+    // A product beyond u32 does not overflow into acceptance or a panic.
+    let error = checked_pixel_size(u32::MAX as f64, u32::MAX as f64, "test").unwrap_err();
+    assert!(error.contains("render budget"), "{error}");
+    let error = checked_bundle_pixel_size(8192.0, 4097.0, "test").unwrap_err();
+    assert!(
+        error.contains("render budget")
+            && error.contains("choose a smaller node or narrower scope")
+            && !error.contains("scale")
+            && !error.contains("maxSize"),
+        "{error}"
+    );
+    for (width, height) in [(f64::NAN, 1.0), (1.0, f64::INFINITY), (-1.0, 1.0)] {
+        assert!(
+            checked_bundle_pixel_size(width, height, "test").is_err(),
+            "{width}x{height}"
+        );
+    }
+
+    let png_header = |width: u32, height: u32| {
+        let mut png = vec![
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+        ];
+        png.extend_from_slice(&width.to_be_bytes());
+        png.extend_from_slice(&height.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        png
+    };
+    assert!(check_source_image("exact", &png_header(8192, 4096)).is_ok());
+    let error = check_source_image("png", &png_header(8192, 4097)).unwrap_err();
+    assert!(
+        error.contains("8192x4097") && error.contains("render budget"),
+        "{error}"
+    );
+
+    // The same bounded header check covers the other raster formats the renderer decodes.
+    let mut gif = b"GIF89a".to_vec();
+    gif.extend_from_slice(&10000u16.to_le_bytes());
+    gif.extend_from_slice(&4000u16.to_le_bytes());
+    gif.extend_from_slice(&[0u8; 4]);
+    let error = check_source_image("gif", &gif).unwrap_err();
+    assert!(
+        error.contains("10000x4000") && error.contains("render budget"),
+        "{error}"
+    );
+    let mut webp = vec![0u8; 30];
+    webp[0..4].copy_from_slice(b"RIFF");
+    webp[8..12].copy_from_slice(b"WEBP");
+    webp[12..16].copy_from_slice(b"VP8X");
+    webp[24..27].copy_from_slice(&8191u32.to_le_bytes()[..3]);
+    webp[27..30].copy_from_slice(&4096u32.to_le_bytes()[..3]);
+    let error = check_source_image("webp", &webp).unwrap_err();
+    assert!(
+        error.contains("8192x4097") && error.contains("render budget"),
+        "{error}"
+    );
+    let mut jpeg = vec![0u8; 17];
+    jpeg[0] = 0xff;
+    jpeg[1] = 0xd8;
+    jpeg[2] = 0xff;
+    jpeg[3] = 0xe0;
+    jpeg[4] = 0;
+    jpeg[5] = 4;
+    jpeg[8] = 0xff;
+    jpeg[9] = 0xc0;
+    jpeg[13..15].copy_from_slice(&65535u16.to_be_bytes());
+    jpeg[15..17].copy_from_slice(&65535u16.to_be_bytes());
+    let error = check_source_image("jpeg", &jpeg).unwrap_err();
+    assert!(
+        error.contains("65535x65535") && error.contains("render budget"),
+        "{error}"
+    );
+
+    // Unreadable, zero-sized and unsupported headers are not budget failures.
+    assert!(check_source_image("short", b"\x89PNG\r\n\x1a\n").is_ok());
+    assert!(check_source_image("zero", &png_header(0, 4096)).is_ok());
+    let mut bmp = vec![0u8; 54];
+    bmp[0] = b'B';
+    bmp[1] = b'M';
+    bmp[18..22].copy_from_slice(&100_000i32.to_le_bytes());
+    bmp[22..26].copy_from_slice(&100_000i32.to_le_bytes());
+    assert!(check_source_image("bmp", &bmp).is_ok());
+
+    // Raster output dimensions are checked before Pixmap allocation.
+    let huge_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="8193" height="4096"></svg>"#;
+    let error = pixmap(huge_svg).unwrap_err();
+    assert!(error.contains("render budget"), "{error}");
+
+    // An embedded image with a readable over-budget header fails before resvg decodes it.
+    let huge = png_header(8192, 4097);
+    let data = base64(&huge);
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><image width="10" height="10" href="data:image/png;base64,{data}"/></svg>"#
+    );
+    let error = pixmap(&svg).unwrap_err();
+    assert!(
+        error.contains("8192x4097") && error.contains("render budget"),
+        "{error}"
+    );
+
+    // An unreadable image header is skipped without failing the raster output.
+    let bad = base64(b"\x89PNG\r\n\x1a\n");
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><image width="10" height="10" href="data:image/png;base64,{bad}"/></svg>"#
+    );
+    let skipped = pixmap(&svg).unwrap();
+    assert_eq!((skipped.width(), skipped.height()), (10, 10));
+
+    // A normal image still decodes and draws normally next to skipped images.
+    let normal = png(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4" fill="red"/></svg>"#,
+    )
+    .unwrap();
+    let normal = base64(&normal);
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><image width="10" height="10" preserveAspectRatio="none" href="data:image/png;base64,{normal}"/></svg>"#
+    );
+    let rendered = pixmap(&svg).unwrap();
+    let pixel = rendered.pixel(5, 5).unwrap();
+    assert!(
+        pixel.red() > 250 && pixel.green() < 5 && pixel.blue() < 5,
+        "{pixel:?}"
+    );
+
+    // The renderer's pattern-embedded image path rechecks before mip decoding and resvg decode.
+    let tree = Tree {
+        nodes: Default::default(),
+        children: Default::default(),
+        blobs: Vec::new(),
+    };
+    let frame = serde_json::json!({
+        "id": "1:1", "type": "FRAME",
+        "_r": {
+            "size": { "x": 10, "y": 10 }, "m": [1,0,0,1,0,0],
+            "fillPaints": [{ "type": "IMAGE", "image": { "hash": "huge" } }]
+        }
+    });
+    let images = |_: &str| Some(huge.clone());
+    for raster in [false, true] {
+        let mut builder = Svg::new(&tree, &images);
+        if raster {
+            builder = builder.for_raster();
+        }
+        let svg = builder.document(&frame, [0.0, 0.0, 10.0, 10.0], 1.0);
+        let error = pixmap(&svg).unwrap_err();
+        assert!(
+            error.contains("8192x4097") && error.contains("render budget"),
+            "raster {raster}: {error}"
+        );
+    }
+}
+
+#[test]
+fn webp_frame_metadata_is_bounded_before_decoding_and_bad_headers_fall_back() {
+    const TINY_WEBP: &[u8] = &[
+        0x52, 0x49, 0x46, 0x46, 0x3c, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38,
+        0x20, 0x30, 0x00, 0x00, 0x00, 0xd0, 0x01, 0x00, 0x9d, 0x01, 0x2a, 0x02, 0x00, 0x02, 0x00,
+        0x02, 0x00, 0x34, 0x25, 0xa0, 0x02, 0x74, 0xba, 0x01, 0xf8, 0x00, 0x03, 0xb0, 0x00, 0xfe,
+        0xf0, 0xc4, 0x0b, 0xff, 0x20, 0xb9, 0x61, 0x75, 0xc8, 0xd7, 0xff, 0x20, 0x3f, 0xe4, 0x07,
+        0xfc, 0x80, 0xff, 0xf8, 0xf2, 0x00, 0x00, 0x00,
+    ];
+    let tiny_vp8 = &TINY_WEBP[20..];
+    let chunk = |out: &mut Vec<u8>, fourcc: &[u8; 4], payload: &[u8]| {
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        if payload.len() & 1 != 0 {
+            out.push(0);
+        }
+    };
+    let webp = |flags: u8, canvas: (u32, u32), chunks: &[(&[u8; 4], Vec<u8>)]| {
+        let mut body = b"WEBP".to_vec();
+        let mut vp8x = vec![0u8; 10];
+        vp8x[0] = flags;
+        vp8x[4..7].copy_from_slice(&(canvas.0 - 1).to_le_bytes()[..3]);
+        vp8x[7..10].copy_from_slice(&(canvas.1 - 1).to_le_bytes()[..3]);
+        chunk(&mut body, b"VP8X", &vp8x);
+        for (fourcc, payload) in chunks {
+            chunk(&mut body, fourcc, payload);
+        }
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    };
+    let vp8_header = |width: u16, height: u16| {
+        let mut data = vec![0u8; 10];
+        data[3..6].copy_from_slice(&[0x9d, 0x01, 0x2a]);
+        data[6..8].copy_from_slice(&width.to_le_bytes());
+        data[8..10].copy_from_slice(&height.to_le_bytes());
+        data
+    };
+    let vp8l_header = |width: u32, height: u32| {
+        let mut data = vec![0x2f];
+        data.extend_from_slice(&((width - 1) | ((height - 1) << 14)).to_le_bytes());
+        data
+    };
+    let anmf = |frame: (u32, u32), subchunks: &[(&[u8; 4], Vec<u8>)]| {
+        let mut payload = vec![0u8; 16];
+        payload[6..9].copy_from_slice(&(frame.0 - 1).to_le_bytes()[..3]);
+        payload[9..12].copy_from_slice(&(frame.1 - 1).to_le_bytes()[..3]);
+        for (fourcc, data) in subchunks {
+            chunk(&mut payload, fourcc, data);
+        }
+        payload
+    };
+    // Build the SVG without rendering it: the precheck must stop over-budget embedded frame
+    // metadata before resvg allocates anything.
+    let check_embedded = |bytes: &[u8]| {
+        let data = base64(bytes);
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><image width="10" height="10" href="data:image/webp;base64,{data}"/></svg>"#
+        );
+        let mut options = resvg::usvg::Options::default();
+        options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+        let tree = resvg::usvg::Tree::from_str(&svg, &options).unwrap();
+        let mut result = Ok(());
+        check_pixmap_images(tree.root(), &mut result);
+        result
+    };
+    let check_all = |bytes: &[u8], dims: &str| {
+        let error = check_source_image("webp", bytes).unwrap_err();
+        assert!(
+            error.contains(dims) && error.contains("render budget"),
+            "{error}"
+        );
+        let error = check_embedded(bytes).unwrap_err();
+        assert!(
+            error.contains(dims) && error.contains("render budget"),
+            "{error}"
+        );
+    };
+    let normal = |bytes: &[u8]| {
+        assert_eq!(image_header_size(bytes), Some((2, 2)));
+        assert!(check_source_image("normal", bytes).is_ok());
+        let data = base64(bytes);
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><image width="10" height="10" preserveAspectRatio="none" href="data:image/webp;base64,{data}"/></svg>"#
+        );
+        let rendered = pixmap(&svg).unwrap();
+        let pixel = rendered.pixel(5, 5).unwrap();
+        assert!(
+            pixel.red() > 250 && pixel.green() < 5 && pixel.blue() < 5,
+            "{pixel:?}"
+        );
+    };
+
+    // Simple and extended static WebP images still decode normally.
+    assert_eq!(image_header_size(TINY_WEBP), Some((2, 2)));
+    assert!(check_source_image("normal", TINY_WEBP).is_ok());
+    let normal_simple = {
+        let data = base64(TINY_WEBP);
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><image width="10" height="10" preserveAspectRatio="none" href="data:image/webp;base64,{data}"/></svg>"#
+        );
+        pixmap(&svg).unwrap()
+    };
+    let pixel = normal_simple.pixel(5, 5).unwrap();
+    assert!(
+        pixel.red() > 250 && pixel.green() < 5 && pixel.blue() < 5,
+        "{pixel:?}"
+    );
+    let normal_static = webp(0, (2, 2), &[(b"VP8 ", tiny_vp8.to_vec())]);
+    normal(&normal_static);
+    let mut huge_simple = TINY_WEBP.to_vec();
+    huge_simple[26..28].copy_from_slice(&8192u16.to_le_bytes());
+    huge_simple[28..30].copy_from_slice(&4097u16.to_le_bytes());
+    check_all(&huge_simple, "8192x4097");
+
+    // A small VP8X canvas hiding an over-budget static VP8/VP8L frame fails both checks
+    // before any image decode or allocation.
+    let huge_vp8 = webp(0, (2, 2), &[(b"VP8 ", vp8_header(8192, 4097))]);
+    check_all(&huge_vp8, "8192x4097");
+    let huge_vp8l = webp(0, (2, 2), &[(b"VP8L", vp8l_header(8192, 4097))]);
+    check_all(&huge_vp8l, "8192x4097");
+
+    // Animated WebP uses its canvas, first ANMF frame header and nested first-frame bitstream.
+    let anim = vec![0u8; 6];
+    let normal_animated = webp(
+        0x02,
+        (2, 2),
+        &[
+            (b"ANIM", anim.clone()),
+            (b"ANMF", anmf((2, 2), &[(b"VP8 ", tiny_vp8.to_vec())])),
+        ],
+    );
+    normal(&normal_animated);
+    let huge_animated = webp(
+        0x02,
+        (2, 2),
+        &[
+            (b"ANIM", anim.clone()),
+            (b"ANMF", anmf((2, 2), &[(b"VP8 ", vp8_header(8192, 4097))])),
+        ],
+    );
+    check_all(&huge_animated, "8192x4097");
+    let huge_animated_alpha = webp(
+        0x12,
+        (2, 2),
+        &[
+            (b"ANIM", anim.clone()),
+            (
+                b"ANMF",
+                anmf(
+                    (2, 2),
+                    &[(b"ALPH", vec![0; 5]), (b"VP8 ", vp8_header(8192, 4097))],
+                ),
+            ),
+        ],
+    );
+    check_all(&huge_animated_alpha, "8192x4097");
+    let normal_animated_alpha = webp(
+        0x12,
+        (2, 2),
+        &[
+            (b"ANIM", anim.clone()),
+            (
+                b"ANMF",
+                anmf(
+                    (2, 2),
+                    &[
+                        (b"ALPH", vec![0, 255, 255, 255, 255]),
+                        (b"VP8 ", tiny_vp8.to_vec()),
+                    ],
+                ),
+            ),
+        ],
+    );
+    normal(&normal_animated_alpha);
+    // image-webp passes the payload after ALPH to Vp8Decoder without checking its fourcc, so
+    // a differently named next chunk carrying a VP8 frame must be checked too.
+    for tag in [b"VP8L", b"JUNK"] {
+        let huge_after_alpha = webp(
+            0x12,
+            (2, 2),
+            &[
+                (b"ANIM", anim.clone()),
+                (
+                    b"ANMF",
+                    anmf(
+                        (2, 2),
+                        &[(b"ALPH", vec![0; 5]), (tag, vp8_header(8192, 4097))],
+                    ),
+                ),
+            ],
+        );
+        check_all(&huge_after_alpha, "8192x4097");
+        let mut truncated = huge_after_alpha;
+        truncated.truncate(truncated.len() - 6);
+        assert!(check_source_image("truncated-alpha", &truncated).is_ok());
+        assert!(check_embedded(&truncated).is_ok());
+    }
+
+    // image-webp's ALPH size guard ignores the odd ALPH padding byte, so the decoder reads one
+    // byte past a declared ANMF payload from the actual file stream. A 10-byte VP8 header split
+    // across that boundary must still be checked; without the trailing byte the real EOF leaves
+    // the header unreadable and falls back to the small canvas.
+    let odd_alpha_frame = anmf(
+        (2, 2),
+        &[(b"ALPH", vec![0; 5]), (b"VP8 ", vp8_header(8192, 4097))],
+    );
+    assert_eq!(odd_alpha_frame.len(), 48);
+    let spill_anmf = {
+        let mut body = b"WEBP".to_vec();
+        let mut vp8x = vec![0u8; 10];
+        vp8x[0] = 0x12;
+        vp8x[4..7].copy_from_slice(&1u32.to_le_bytes()[..3]);
+        vp8x[7..10].copy_from_slice(&1u32.to_le_bytes()[..3]);
+        chunk(&mut body, b"VP8X", &vp8x);
+        chunk(&mut body, b"ANIM", &anim);
+        body.extend_from_slice(b"ANMF");
+        body.extend_from_slice(&((odd_alpha_frame.len() - 1) as u32).to_le_bytes());
+        body.extend_from_slice(&odd_alpha_frame);
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    };
+    check_all(&spill_anmf, "8192x4097");
+    let spill_eof = &spill_anmf[..spill_anmf.len() - 1];
+    assert_eq!(image_header_size(spill_eof), Some((2, 2)));
+    assert!(check_source_image("truncated-odd-alpha", spill_eof).is_ok());
+    assert!(check_embedded(spill_eof).is_ok());
+
+    // A short ANMF frame followed by an unrelated top-level VP8 chunk must not read that
+    // following block as the frame bitstream.
+    let short_anmf_then_vp8 = webp(
+        0x02,
+        (2, 2),
+        &[
+            (b"ANIM", anim.clone()),
+            (b"ANMF", anmf((2, 2), &[])),
+            (b"VP8 ", vp8_header(8192, 4097)),
+        ],
+    );
+    assert_eq!(image_header_size(&short_anmf_then_vp8), Some((2, 2)));
+    assert!(check_source_image("short-anmf", &short_anmf_then_vp8).is_ok());
+    assert!(check_embedded(&short_anmf_then_vp8).is_ok());
+
+    // A frame subchunk whose declared size extends past a short ANMF payload must be checked
+    // only within the ANMF boundary; the following unrelated VP8 header cannot complete it.
+    let short_vp8_in_anmf = {
+        let mut payload = anmf((2, 2), &[]);
+        let fake = vp8_header(8192, 4097);
+        payload.extend_from_slice(b"VP8 ");
+        payload.extend_from_slice(&10u32.to_le_bytes());
+        payload.extend_from_slice(&fake[..8]);
+        webp(
+            0x02,
+            (2, 2),
+            &[(b"ANIM", anim.clone()), (b"ANMF", payload), (b"VP8 ", fake)],
+        )
+    };
+    assert_eq!(image_header_size(&short_vp8_in_anmf), Some((2, 2)));
+    assert!(check_source_image("short-frame", &short_vp8_in_anmf).is_ok());
+    assert!(check_embedded(&short_vp8_in_anmf).is_ok());
+
+    // A normal animated first frame still works when an unrelated top-level chunk follows it.
+    let normal_animated_then_vp8 = webp(
+        0x02,
+        (2, 2),
+        &[
+            (b"ANIM", anim.clone()),
+            (b"ANMF", anmf((2, 2), &[(b"VP8 ", tiny_vp8.to_vec())])),
+            (b"VP8 ", vp8_header(8192, 4097)),
+        ],
+    );
+    normal(&normal_animated_then_vp8);
+
+    // A short VP8X declared chunk of 8 bytes is scanned from 20 + 8 = 28 by image-webp, even
+    // though the 10-byte canvas header overlaps the next VP8 chunk header. The canvas stays
+    // under the budget while the overlapping static VP8 frame is over it.
+    let short_vp8x_overlap = {
+        let mut bytes = vec![0u8; 28];
+        bytes[0..4].copy_from_slice(b"RIFF");
+        bytes[8..12].copy_from_slice(b"WEBP");
+        bytes[12..16].copy_from_slice(b"VP8X");
+        bytes[16..20].copy_from_slice(&8u32.to_le_bytes());
+        bytes[24..27].copy_from_slice(&1u32.to_le_bytes()[..3]);
+        bytes.extend_from_slice(b"VP8 ");
+        bytes.extend_from_slice(&10u32.to_le_bytes());
+        bytes.extend_from_slice(&vp8_header(8192, 4097));
+        let riff_size = (bytes.len() - 8) as u32;
+        bytes[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        bytes
+    };
+    assert_eq!(image_header_size(&short_vp8x_overlap), Some((8192, 4097)));
+    check_all(&short_vp8x_overlap, "8192x4097");
+    let truncated_overlap = &short_vp8x_overlap[..short_vp8x_overlap.len() - 10];
+    assert!(check_source_image("truncated-overlap", truncated_overlap).is_ok());
+    assert!(check_embedded(truncated_overlap).is_ok());
+
+    // A readable frame header must agree with its canvas even when the VP8X canvas is
+    // unreadable or the frame metadata is truncated: fall back without failing.
+    assert_eq!(image_header_size(b"RIFF\0\0\0\0WEBP"), None);
+    assert!(check_source_image("short", b"RIFF\0\0\0\0WEBP").is_ok());
+    let short_vp8x = &webp(0, (2, 2), &[])[..24];
+    assert_eq!(image_header_size(short_vp8x), None);
+    assert!(check_source_image("short-vp8x", short_vp8x).is_ok());
+    let truncated_frame = webp(0, (2, 2), &[(b"VP8 ", vec![0; 8])]);
+    assert_eq!(image_header_size(&truncated_frame), Some((2, 2)));
+    assert!(check_source_image("truncated-frame", &truncated_frame).is_ok());
+    let truncated_anmf = webp(
+        0x02,
+        (2, 2),
+        &[(b"ANIM", vec![0; 6]), (b"ANMF", vec![0; 12])],
+    );
+    assert_eq!(image_header_size(&truncated_anmf), Some((2, 2)));
+    assert!(check_source_image("truncated-anmf", &truncated_anmf).is_ok());
+}
+
+#[test]
 fn prepared_page_export_draws_backdrop_across_the_child_union() {
     use kiwi_schema::Value;
     let page = Value::Object(

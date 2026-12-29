@@ -230,11 +230,18 @@ pub(crate) fn prepared_export(
         return Ok((image, report));
     }
     // Fit the longest side into `max_px`, so an agent's inline image stays small.
-    let longest = (area[2] - area[0]).max(area[3] - area[1]) * scale;
+    let (width, height) = (area[2] - area[0], area[3] - area[1]);
+    let longest = width.max(height) * scale;
     let scale = match max_px {
         Some(max) if longest > f64::from(max) => scale * f64::from(max) / longest,
         _ => scale,
     };
+    // Check the scaled raster size after scale/maxSize and before SVG generation or allocation.
+    render::checked_pixel_size(
+        width * scale,
+        height * scale,
+        &format!("export of node {id} at scale {scale:.4}"),
+    )?;
     let (svg, dropped) = prepared.export_svg_reporting(tree, area, scale, layout);
     note(&dropped);
     let pixmap = render::pixmap(&svg)?;
@@ -816,6 +823,199 @@ mod tests {
         let full = encode(&p, Format::Jpg, 90, None).unwrap().bytes.len();
         let fit = encode(&p, Format::Jpg, 90, Some(full / 2)).unwrap();
         assert!(fit.bytes.len() <= full / 2 && fit.quality < 90);
+    }
+
+    #[test]
+    fn pixel_budget_checks_raster_after_scale_and_max_size_but_not_pure_svg() {
+        use kiwi_schema::Value as K;
+        let object = |fields: Vec<(&'static str, K<'static>)>| {
+            K::Object("Test", fields.into_iter().collect())
+        };
+        let frame = |width: f32, height: f32| {
+            object(vec![
+                ("type", K::Enum("NodeType", "FRAME")),
+                (
+                    "size",
+                    object(vec![("x", K::Float(width)), ("y", K::Float(height))]),
+                ),
+            ])
+        };
+        let huge = frame(100_000.0, 100_000.0);
+        let over = frame(8192.0, 4097.0);
+        let tree = Tree {
+            nodes: std::collections::HashMap::from([("1:1".into(), &huge), ("1:2".into(), &over)]),
+            children: std::collections::HashMap::new(),
+            blobs: Vec::new(),
+        };
+        let run = |id: &str, format: Format, scale: f64, max_px: Option<u32>| {
+            export(
+                &tree,
+                Path::new("unread.fig"),
+                id,
+                format,
+                false,
+                scale,
+                80,
+                None,
+                max_px,
+                &[],
+            )
+        };
+        let (svg, _) = run("1:1", Format::Svg, 1.0, None).expect("pure SVG is not raster-bounded");
+        assert_eq!((svg.width, svg.height), (100_000, 100_000));
+        let error = run("1:1", Format::Png, 1.0, None)
+            .err()
+            .expect("oversized raster export must fail")
+            .to_string();
+        assert!(
+            error.contains("render budget")
+                && error.contains("scale")
+                && error.contains("maxSize")
+                && error.contains("smaller node")
+                && !error.contains("narrower scope"),
+            "{error}"
+        );
+        // maxSize shrinks the scaled raster back under the budget before allocation.
+        let (fit, _) = run("1:1", Format::Png, 1.0, Some(16)).expect("maxSize fits the budget");
+        assert_eq!((fit.width, fit.height), (16, 16));
+
+        // One pixel over the threshold fails for raster only; SVG canvas stays unbounded.
+        let (svg, _) = run("1:2", Format::Svg, 1.0, None).expect("SVG canvas is not limited");
+        assert_eq!((svg.width, svg.height), (8192, 4097));
+        let error = run("1:2", Format::Png, 1.0, None)
+            .err()
+            .expect("over-budget raster must fail")
+            .to_string();
+        assert!(
+            error.contains("8192x4097") && error.contains("render budget"),
+            "{error}"
+        );
+
+        // Non-finite scales are rejected for raster; SVG ignores scale.
+        for scale in [f64::NAN, f64::INFINITY, -1.0] {
+            let error = run("1:1", Format::Png, scale, None)
+                .err()
+                .expect("invalid scale must fail")
+                .to_string();
+            assert!(error.contains("invalid dimensions"), "{scale}: {error}");
+        }
+        let (svg, _) =
+            run("1:2", Format::Svg, f64::NAN, None).expect("SVG export ignores raster scale");
+        assert_eq!((svg.width, svg.height), (8192, 4097));
+    }
+
+    #[test]
+    fn source_pixel_budget_and_unreadable_images_keep_main_export_semantics() {
+        use kiwi_schema::Value as K;
+        use std::collections::HashMap;
+        use std::fs::File;
+        use std::io::Write;
+        let object = |fields: Vec<(&'static str, K<'static>)>| {
+            K::Object("Test", fields.into_iter().collect())
+        };
+        let png_header = |width: u32, height: u32| {
+            let mut png = vec![
+                0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+            ];
+            png.extend_from_slice(&width.to_be_bytes());
+            png.extend_from_slice(&height.to_be_bytes());
+            png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+            png
+        };
+        let run = |images: &[(&str, Vec<u8>)],
+                   hashes: &[&str],
+                   format: Format|
+         -> Result<Image, String> {
+            let paints = hashes
+                .iter()
+                .map(|hash| {
+                    object(vec![
+                        ("type", K::Enum("PaintType", "IMAGE")),
+                        (
+                            "image",
+                            object(vec![("hash", K::String((*hash).to_owned()))]),
+                        ),
+                    ])
+                })
+                .collect();
+            let node = object(vec![
+                ("type", K::Enum("NodeType", "FRAME")),
+                ("name", K::String("Frame".into())),
+                (
+                    "size",
+                    object(vec![("x", K::Float(8.0)), ("y", K::Float(8.0))]),
+                ),
+                ("fillPaints", K::Array(paints)),
+            ]);
+            let tree = Tree {
+                nodes: HashMap::from([("1:1".into(), &node)]),
+                children: HashMap::new(),
+                blobs: Vec::new(),
+            };
+            let dir = crate::test_support::TestDir::new();
+            let path = dir.join("input.fig");
+            let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+            for (hash, bytes) in images {
+                zip.start_file(
+                    format!("images/{hash}"),
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+                zip.write_all(bytes).unwrap();
+            }
+            zip.finish().unwrap();
+            export(&tree, &path, "1:1", format, false, 1.0, 80, None, None, &[])
+                .map(|(image, _)| image)
+                .map_err(|e| e.to_string())
+        };
+
+        // A readable over-budget source image fails PNG and SVG exports before rendering.
+        let huge = png_header(8192, 4097);
+        for format in [Format::Png, Format::Svg] {
+            let error = run(&[("huge", huge.clone())], &["huge"], format)
+                .err()
+                .expect("over-budget source image must fail");
+            assert!(
+                error.contains("huge")
+                    && error.contains("8192x4097")
+                    && error.contains("render budget"),
+                "{format:?}: {error}"
+            );
+        }
+
+        // Bad and truncated headers coexist with a normal image in PNG and SVG output.
+        let normal = render::png(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4" fill="red"/></svg>"#,
+        )
+        .unwrap();
+        let bad = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut truncated = normal.clone();
+        truncated.truncate(24);
+        let images = [("bad", bad), ("truncated", truncated), ("normal", normal)];
+        for format in [Format::Svg, Format::Png] {
+            let image = run(&images, &["bad", "truncated", "normal"], format)
+                .unwrap_or_else(|e| panic!("{format:?}: {e}"));
+            assert_eq!((image.width, image.height), (8, 8));
+            if format == Format::Svg {
+                assert!(image.bytes.starts_with(b"<svg "));
+                let marker = b"data:image/png;base64,";
+                assert_eq!(
+                    image
+                        .bytes
+                        .windows(marker.len())
+                        .filter(|w| *w == marker)
+                        .count(),
+                    3
+                );
+            } else {
+                let rendered = resvg::tiny_skia::Pixmap::decode_png(&image.bytes).unwrap();
+                let pixel = rendered.pixel(4, 4).unwrap();
+                assert!(
+                    pixel.red() > 250 && pixel.green() < 5 && pixel.blue() < 5,
+                    "{pixel:?}"
+                );
+            }
+        }
     }
 
     #[test]
