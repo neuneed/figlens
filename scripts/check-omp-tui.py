@@ -55,6 +55,13 @@ def wait_text(text, start=0):
     raise AssertionError(f'Native OMP dialog did not show {text!r}')
 
 
+def last_output():
+    # Colors, titles and other control characters would hide the text in a CI log.
+    text = re.sub(r'\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|.)', '', raw.decode('utf-8', errors='replace'))
+    lines = [line.rstrip() for line in re.sub(r'[^\S\n]|[\x00-\x09\x0b-\x1f\x7f]', ' ', text).splitlines()]
+    return '\n'.join(line for line in lines if line)[-3000:]
+
+
 def send(keys):
     start = len(raw)
     os.write(fd, keys)
@@ -81,6 +88,9 @@ try:
     else:
         raise AssertionError('Native OMP review did not finish')
     print(json.dumps({'nativeDialogs': steps, 'completed': True}))
+except (AssertionError, RuntimeError):
+    print(f'OMP wrote {len(raw)} bytes; steps done: {steps}; the end of its text:\n{last_output()}', file=sys.stderr)
+    raise
 finally:
     (output / 'omp-tui.raw').write_bytes(raw)
     (output / 'omp-tui-steps.json').write_text(json.dumps(steps, indent=2) + '\n')

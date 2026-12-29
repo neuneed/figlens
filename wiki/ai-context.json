@@ -78,6 +78,14 @@
         }
       ]
     },
+    "node-index": {
+      "description": "Changing the node index or a scoped decode built on it.",
+      "sources": [
+        {
+          "path": "wiki/node-index.md"
+        }
+      ]
+    },
     "fig-format": {
       "description": "Changing decoding, emitted REST fields or variables.",
       "sources": [

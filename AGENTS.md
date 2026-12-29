@@ -41,6 +41,7 @@ python3 scripts/ai-context.py check     # validate paths, headings, links, orpha
 | `pull` | Changing browser pull, profiles, helper or login/logout |
 | `accounts` | Changing browser/API alias routing, accounts.json or environment references |
 | `performance` | Measuring load time and memory, the perf baseline, cache or decode cost |
+| `node-index` | Changing the node index or a scoped decode built on it |
 | `parsing` | Changing untrusted container/schema/value decoding or parsing budgets |
 | `fig-format` | Changing decoding, emitted REST fields or variables |
 | `instances` | Changing instance expansion: overrides, derived rows, properties, constraints, scale |

@@ -1232,7 +1232,8 @@ fn fields(k: &Obj, kind: &str, parent: Option<&Obj>) -> Obj {
         let sizing = |horizontal: bool| {
             // On the parent's primary axis a child fills by growing, on the counter axis by stretching.
             if let Some(pm) = parent_mode {
-                let fills = if (pm == "HORIZONTAL") == horizontal {
+                // A grid counts as horizontal here.
+                let fills = if (pm != "VERTICAL") == horizontal {
                     num("stackChildPrimaryGrow").unwrap_or(0.0) > 0.0
                 } else {
                     text("stackChildAlignSelf") == Some("STRETCH")
@@ -1934,6 +1935,32 @@ mod tests {
         assert_eq!(
             (&out["layoutSizingHorizontal"], &out["layoutSizingVertical"]),
             (&json!("FILL"), &json!("FILL"))
+        );
+    }
+
+    #[test]
+    fn a_grid_child_grows_across_its_column_and_stretches_down_its_row() {
+        let parent = obj(json!({ "stackMode": "GRID" }));
+        let sizing = |fill: Json| {
+            let mut k = obj(json!({
+                "stackMode": "HORIZONTAL",
+                "stackPrimarySizing": "FIXED",
+                "stackCounterSizing": "FIXED",
+            }));
+            k.extend(obj(fill));
+            let out = fields(&k, "FRAME", Some(&parent));
+            [
+                out["layoutSizingHorizontal"].clone(),
+                out["layoutSizingVertical"].clone(),
+            ]
+        };
+        assert_eq!(
+            sizing(json!({ "stackChildPrimaryGrow": 1.0 })),
+            ["FILL", "FIXED"]
+        );
+        assert_eq!(
+            sizing(json!({ "stackChildAlignSelf": "STRETCH" })),
+            ["FIXED", "FILL"]
         );
     }
 

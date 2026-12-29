@@ -1,9 +1,11 @@
 //! Bounded preflight of the pinned Kiwi decoder's schema and value paths.
 
+use std::ops::Range;
+
 use crate::FigError;
 use kiwi_schema::{
     ByteBuffer, DefKind, Field, Schema, TYPE_BOOL, TYPE_BYTE, TYPE_FLOAT, TYPE_INT, TYPE_INT64,
-    TYPE_STRING, TYPE_UINT, TYPE_UINT64,
+    TYPE_STRING, TYPE_UINT, TYPE_UINT64, Value,
 };
 
 pub(crate) const CANVAS_BYTES: u64 = 512 * 1024 * 1024;
@@ -234,10 +236,181 @@ fn field_value(
     }
 }
 
+/// Where one `nodeChanges` record is in the decompressed message, and what links it to the others.
+/// A field that is absent or has another shape in the file's schema is `None`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeEntry<'a> {
+    /// The bytes of the record, its end marker included: `Value::decode` reads them as one node.
+    pub bytes: Range<usize>,
+    /// `sessionID` and `localID`; `None` also for Figma's `u32::MAX:u32::MAX`, as in `guid_key`.
+    pub guid: Option<(u32, u32)>,
+    pub parent: Option<(u32, u32)>,
+    pub node_type: Option<&'a str>,
+    /// The published key of a component, style or variable.
+    pub key: Option<Box<str>>,
+}
+
+/// Walks the message once under the budgets of [`message`] and accepts the same input, but keeps
+/// the position and the links of each node instead of building a value.
+pub(crate) fn node_index<'a>(
+    schema: &'a Schema,
+    root: i32,
+    bytes: &[u8],
+    limits: Limits,
+) -> Result<Vec<NodeEntry<'a>>, FigError> {
+    let mut nodes = Vec::new();
+    if !has_fields(schema, root) {
+        return message(schema, root, bytes, limits).map(|()| nodes);
+    }
+    let mut budget = Budget::new(limits.items, "decoded items");
+    let bb = &mut ByteBuffer::new(bytes);
+    enter(1, limits, &mut budget)?;
+    each_field(schema, root, bb, &mut budget, |field, bb, budget| {
+        let depth = child_depth(1, limits)?;
+        if field.name != "nodeChanges" {
+            return field_value(schema, field, bb, depth, limits, budget);
+        }
+        // A repeated field replaces the one before it, as in the decoder.
+        nodes.clear();
+        if !field.is_array || !has_fields(schema, field.type_id) {
+            return field_value(schema, field, bb, depth, limits, budget);
+        }
+        enter(depth, limits, budget)?;
+        let len = bb.read_var_uint().map_err(invalid_message)? as usize;
+        budget.check(len)?;
+        for _ in 0..len {
+            let depth = child_depth(depth, limits)?;
+            nodes.push(node_entry(
+                schema,
+                field.type_id,
+                bb,
+                depth,
+                limits,
+                budget,
+            )?);
+        }
+        Ok(())
+    })?;
+    Ok(nodes)
+}
+
+fn node_entry<'a>(
+    schema: &'a Schema,
+    type_id: i32,
+    bb: &mut ByteBuffer<'_>,
+    depth: usize,
+    limits: Limits,
+    budget: &mut Budget,
+) -> Result<NodeEntry<'a>, FigError> {
+    enter(depth, limits, budget)?;
+    let start = bb.index();
+    let mut entry = NodeEntry {
+        bytes: start..start,
+        guid: None,
+        parent: None,
+        node_type: None,
+        key: None,
+    };
+    each_field(schema, type_id, bb, budget, |field, bb, budget| {
+        let at = bb.index();
+        field_value(
+            schema,
+            field,
+            bb,
+            child_depth(depth, limits)?,
+            limits,
+            budget,
+        )?;
+        if !matches!(field.name.as_str(), "guid" | "parentIndex" | "type" | "key") {
+            return Ok(());
+        }
+        // These bytes passed the budgets above, so the decoder can read them.
+        let value = if field.is_array {
+            None
+        } else {
+            let bytes = &bb.data()[at..bb.index()];
+            Some(Value::decode(schema, field.type_id, bytes).map_err(invalid_message)?)
+        };
+        match field.name.as_str() {
+            "guid" => entry.guid = value.as_ref().and_then(guid),
+            "parentIndex" => {
+                entry.parent = value.as_ref().and_then(|v| v.get("guid")).and_then(guid);
+            }
+            "type" => {
+                entry.node_type = match value {
+                    Some(Value::Enum(_, name)) => Some(name),
+                    _ => None,
+                };
+            }
+            _ => {
+                entry.key = match value {
+                    Some(Value::String(key)) => Some(key.into()),
+                    _ => None,
+                };
+            }
+        }
+        Ok(())
+    })?;
+    entry.bytes.end = bb.index();
+    Ok(entry)
+}
+
+/// The same ids as `crate::guid_key`, as numbers.
+fn guid(value: &Value) -> Option<(u32, u32)> {
+    let (Value::UInt(session), Value::UInt(local)) =
+        (value.get("sessionID")?, value.get("localID")?)
+    else {
+        return None;
+    };
+    Some((*session, *local)).filter(|id| *id != (u32::MAX, u32::MAX))
+}
+
+fn has_fields(schema: &Schema, type_id: i32) -> bool {
+    usize::try_from(type_id)
+        .ok()
+        .and_then(|index| schema.defs.get(index))
+        .is_some_and(|def| def.kind != DefKind::Enum)
+}
+
+/// Calls `visit` at the value of each field that is present; `visit` reads that value.
+fn each_field<'a>(
+    schema: &Schema,
+    type_id: i32,
+    bb: &mut ByteBuffer<'a>,
+    budget: &mut Budget,
+    mut visit: impl FnMut(&Field, &mut ByteBuffer<'a>, &mut Budget) -> Result<(), FigError>,
+) -> Result<(), FigError> {
+    let def = usize::try_from(type_id)
+        .ok()
+        .and_then(|index| schema.defs.get(index))
+        .ok_or_else(|| invalid_message(()))?;
+    match def.kind {
+        DefKind::Enum => Err(invalid_message(())),
+        DefKind::Struct => {
+            budget.check(def.fields.len())?;
+            def.fields
+                .iter()
+                .try_for_each(|field| visit(field, bb, budget))
+        }
+        DefKind::Message => loop {
+            let id = bb.read_var_uint().map_err(invalid_message)?;
+            if id == 0 {
+                return Ok(());
+            }
+            let field = def
+                .field_value_to_index
+                .get(&id)
+                .and_then(|index| def.fields.get(*index))
+                .ok_or_else(|| invalid_message(()))?;
+            visit(field, bb, budget)?;
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kiwi_schema::{Def, Value};
+    use kiwi_schema::Def;
 
     fn field(name: &str, type_id: i32, is_array: bool) -> Field {
         Field {
@@ -366,5 +539,204 @@ mod tests {
             vec![field("values", TYPE_UINT, true)],
         )]);
         message(&schema, 0, &[1, 0, 0], Limits { depth: 2, items: 2 }).unwrap();
+    }
+
+    /// Message { version, nodeChanges: [NodeChange { guid, parentIndex, type, key, name }] }
+    fn node_schema() -> Schema {
+        let message = |name: &str, fields: &[(&str, i32, bool)]| {
+            let fields = fields
+                .iter()
+                .zip(1..)
+                .map(|((name, type_id, is_array), value)| Field {
+                    value,
+                    ..field(name, *type_id, *is_array)
+                });
+            Def::new(name.into(), DefKind::Message, fields.collect())
+        };
+        Schema::new(vec![
+            message(
+                "Message",
+                &[("version", TYPE_UINT, false), ("nodeChanges", 1, true)],
+            ),
+            message(
+                "NodeChange",
+                &[
+                    ("guid", 2, false),
+                    ("parentIndex", 3, false),
+                    ("type", 4, false),
+                    ("key", TYPE_STRING, false),
+                    ("name", TYPE_STRING, false),
+                ],
+            ),
+            Def::new(
+                "GUID".into(),
+                DefKind::Struct,
+                vec![
+                    field("sessionID", TYPE_UINT, false),
+                    field("localID", TYPE_UINT, false),
+                ],
+            ),
+            Def::new(
+                "ParentIndex".into(),
+                DefKind::Struct,
+                vec![
+                    field("guid", 2, false),
+                    field("position", TYPE_STRING, false),
+                ],
+            ),
+            Def::new(
+                "NodeType".into(),
+                DefKind::Enum,
+                vec![Field {
+                    value: 7,
+                    ..field("FRAME", 0, false)
+                }],
+            ),
+        ])
+    }
+
+    #[test]
+    fn node_index_reads_links_and_accepts_what_the_preflight_accepts() {
+        let schema = node_schema();
+        let mut bytes = vec![1, 9, 2, 3];
+        let first = bytes.len();
+        // guid 1:300, parent 0:1 at "!", type FRAME, key "k", name "n"
+        bytes.extend([
+            1, 1, 0xac, 2, 2, 0, 1, b'!', 0, 3, 7, 4, b'k', 0, 5, b'n', 0, 0,
+        ]);
+        let second = bytes.len();
+        bytes.push(0); // no fields
+        let third = bytes.len();
+        // The guid that Figma writes for "none".
+        bytes.extend([1, 255, 255, 255, 255, 15, 255, 255, 255, 255, 15, 0]);
+        let end = bytes.len();
+        bytes.push(0);
+
+        let limits = Limits {
+            depth: 6,
+            items: 100,
+        };
+        let entry = |bytes: Range<usize>| NodeEntry {
+            bytes,
+            guid: None,
+            parent: None,
+            node_type: None,
+            key: None,
+        };
+        let nodes = node_index(&schema, 0, &bytes, limits).unwrap();
+        assert_eq!(
+            nodes,
+            [
+                NodeEntry {
+                    guid: Some((1, 300)),
+                    parent: Some((0, 1)),
+                    node_type: Some("FRAME"),
+                    key: Some("k".into()),
+                    ..entry(first..second)
+                },
+                entry(second..third),
+                entry(third..end),
+            ]
+        );
+
+        // The same limit, the same truncation and the same error as the preflight.
+        let same = |bytes: &[u8], limits| {
+            let preflight = message(&schema, 0, bytes, limits).map_err(|e| e.to_string());
+            let index = node_index(&schema, 0, bytes, limits).map_err(|e| e.to_string());
+            assert_eq!(index.map(drop), preflight);
+        };
+        for items in 0..30 {
+            same(&bytes, Limits { depth: 6, items });
+        }
+        for depth in 0..7 {
+            same(&bytes, Limits { depth, items: 100 });
+        }
+        for len in 0..bytes.len() {
+            same(&bytes[..len], limits);
+        }
+
+        // A declared length above the remaining items, with no elements after it.
+        same(&[2, 5], Limits { depth: 6, items: 3 });
+
+        // A repeated `nodeChanges` replaces the first one, as in the decoder.
+        bytes.splice(end.., [2, 1, 0, 0]);
+        let nodes = node_index(&schema, 0, &bytes, limits).unwrap();
+        assert_eq!(nodes, [entry(end + 2..end + 3)]);
+        let decoded = Value::decode(&schema, 0, &bytes).unwrap();
+        assert_eq!(decoded.get("nodeChanges").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn node_index_matches_the_decoder_on_repeated_and_unexpected_fields() {
+        let check = |schema: &Schema, node: &[u8]| {
+            let bytes = [&[2, 1], node, &[0, 0]].concat();
+            let index = node_index(schema, 0, &bytes, VALUES).map_err(|e| e.to_string());
+            let preflight = message(schema, 0, &bytes, VALUES).map_err(|e| e.to_string());
+            assert_eq!(index.as_ref().map(drop), preflight.as_ref().map(drop));
+            let entry = index.ok()?.pop()?;
+            let decoded = Value::decode(schema, 0, &bytes).unwrap();
+            let Some(Value::Array(nodes)) = decoded.get("nodeChanges") else {
+                panic!("no nodeChanges");
+            };
+            assert_eq!(entry.guid, nodes[0].get("guid").and_then(guid));
+            Some((
+                entry.guid,
+                entry.parent,
+                entry.node_type.map(str::to_owned),
+                entry.key,
+            ))
+        };
+        let schema = node_schema();
+        // The last guid and the last key win.
+        assert_eq!(
+            check(&schema, &[1, 1, 2, 4, b'a', 0, 1, 3, 4, 4, b'b', 0]),
+            Some((Some((3, 4)), None, None, Some("b".into())))
+        );
+        // The enum has no value 8.
+        assert_eq!(check(&schema, &[3, 8]), None);
+
+        // The same names with other types: the preflight accepts them, so the index does too.
+        let mut odd = node_schema();
+        for field in &mut odd.defs[1].fields {
+            match field.name.as_str() {
+                "guid" | "parentIndex" | "type" => field.type_id = TYPE_BYTE,
+                "key" => field.is_array = true,
+                _ => {}
+            }
+        }
+        assert_eq!(
+            check(&odd, &[1, 200, 2, 200, 3, 200, 4, 1, b'k', 0]),
+            Some((None, None, None, None))
+        );
+        // A node that is a struct: its fields are checked against the budget before they are read.
+        let mut odd = node_schema();
+        odd.defs[1].kind = DefKind::Struct;
+        odd.defs[1].fields = ["a", "b", "c"]
+            .map(|name| field(name, TYPE_UINT, false))
+            .into();
+        for items in 0..10 {
+            let limits = Limits { depth: 6, items };
+            for bytes in [&[2, 1][..], &[2, 1, 7, 8, 9, 0]] {
+                let index = node_index(&odd, 0, bytes, limits).map_err(|e| e.to_string());
+                let preflight = message(&odd, 0, bytes, limits).map_err(|e| e.to_string());
+                assert_eq!(index.map(drop), preflight, "{items} items, {bytes:?}");
+            }
+        }
+        // `nodeChanges` that is one message and not a list.
+        let mut odd = node_schema();
+        odd.defs[0].fields[1].is_array = false;
+        let one = [2, 1, 1, 2, 0, 0];
+        assert!(message(&odd, 0, &one, VALUES).is_ok());
+        assert!(node_index(&odd, 0, &one, VALUES).unwrap().is_empty());
+        // `nodeChanges` that hold no nodes, and a message that is an enum.
+        let mut odd = node_schema();
+        odd.defs[0].fields[1].type_id = 4;
+        assert!(
+            node_index(&odd, 0, &[2, 1, 7, 0], VALUES)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(node_index(&odd, 4, &[7], VALUES).unwrap().is_empty());
+        assert!(node_index(&odd, 4, &[8], VALUES).is_err());
     }
 }

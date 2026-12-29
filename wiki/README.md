@@ -12,6 +12,7 @@ The wiki holds procedures, reference and decisions, and no task needs all of it 
 | `pull` | Changing browser pull, profiles, helper or login/logout | `pull.md` |
 | `accounts` | Changing browser/API alias routing, accounts.json or environment references | `accounts.md` |
 | `performance` | Measuring load time and memory, reading the perf baseline, changing cache or decode cost | `performance.md` |
+| `node-index` | Changing the node index or a scoped decode built on it | `node-index.md` |
 | `parsing` | Changing untrusted container/schema/value decoding or parsing budgets | `parsing.md`, `clipboard.md` |
 | `fig-format` | Changing decoding, emitted REST fields or variables | `fig-format.md` |
 | `instances` | Changing instance expansion: override and derived rows, component properties, constraint resizes or scale | `instances.md` |
