@@ -170,7 +170,11 @@ usage:
                                              134,217,728 pixels: over it, a composite becomes a
                                              missing asset and the reference fails the bundle, as
                                              does a drawn source image over 33,554,432;
-                                             prints {nodeId,path,warnings}
+                                             assets and renders stage sequentially in one private temp spool
+                                             per frame (unlinked on Unix, delete-on-close on Windows), then
+                                             stream back length-checked into the zip; CLI Ctrl-C/SIGTERM during
+                                             rendering or writing aborts, removes only its own .part and keeps
+                                             existing output; prints {nodeId,path,warnings}
   figlens bundle ... --file-key KEY --name N   set the manifest's file key and frame name;
                                              --states adds related variants and evidence gaps to the bundle;
                                              --hash-source records the .fig's sha256 as manifest
@@ -1009,7 +1013,18 @@ fn dispatch(args: Vec<String>, out: &mut String) -> Result<(), Box<dyn Error>> {
                 .ok()
                 .filter(|_| command != "find")
                 .map(|c| c.node().map(str::to_owned));
-            let result = cli.and_then(|c| c.execute(&tree, &path));
+            // Ctrl-C/SIGTERM during bundle rendering or ZIP writing unwinds through the owned
+            // part cleanup instead of killing the process at the default handler.
+            if command == "bundle" {
+                signals::catch();
+            }
+            let result = cli.and_then(|c| {
+                if command == "bundle" {
+                    c.execute_until(&tree, &path, Some(&signals::INTERRUPTED))
+                } else {
+                    c.execute(&tree, &path)
+                }
+            });
             let result = command::freshness::with_hint(command, result, &path, &|_| true);
             out.push_str(&result?.text()?);
             if let Some(node) = read {
@@ -1151,13 +1166,27 @@ fn batch(
     let jobs = jobs
         .filter(|&n| n > 0)
         .unwrap_or_else(rayon::current_num_threads);
+    // Installed after the frame list is read, so a terminal Ctrl-C while reading stdin still uses
+    // the default handler; from here on every worker polls the flag and cleans its own part.
+    signals::catch();
+    let stop = &signals::INTERRUPTED;
     let stdout = std::sync::Mutex::new(std::io::stdout());
     let write_frame = |id: &String| {
         let path = Path::new(&dir).join(format!("{}.zip", id.replace(':', "-")));
         let one = || -> Result<Vec<String>, String> {
             let key = file_key.as_deref();
-            figlens::bundle::write_with_states(tree, fig, decoded, key, None, id, &path, states)
-                .map_err(|e| e.to_string())
+            figlens::bundle::write_with_states_until(
+                tree,
+                fig,
+                decoded,
+                key,
+                None,
+                id,
+                &path,
+                states,
+                Some(stop),
+            )
+            .map_err(|e| e.to_string())
         };
         // A panic in one frame must not take the others down.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(one))
@@ -1181,6 +1210,9 @@ fn batch(
                 .stack_size(STACK)
                 .spawn_scoped(scope, || {
                     loop {
+                        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
                         let Some(id) = frames.lock().unwrap().next() else {
                             break;
                         };
@@ -1190,6 +1222,13 @@ fn batch(
         }
         Ok(())
     })?;
+    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(figlens::FigError::new(
+            figlens::ErrorKind::Cancelled,
+            "bundle batch interrupted",
+        )
+        .into());
+    }
     Ok(())
 }
 

@@ -53,3 +53,4 @@ The wiki holds procedures, reference and decisions, and no task needs all of it 
 ## History
 
 - [Reviewed component mappings in Pi](history/pi-workflow.md): implementation and verification scope for the preview/Pi release.
+- [Partial semantic metadata performance measurements](history/performance-partial-semantic.md): 2026-10-26 comparisons and post-review verification retained for history.

@@ -433,7 +433,7 @@ pub const TOOLS: &[(&str, &str, &[Param])] = &[
     ),
     (
         "bundle",
-        "Write a design bundle zip for one node or exact instance sublayer: nodes, variables, assets, reference render, context.md. Each 2x composite and the 1x reference is limited to 134,217,728 pixels: over it, a composite becomes a missing asset and the reference fails the bundle, as does a drawn source image over 33,554,432. When the user requests related component states, pass states=true to include their explicit variants and evidence gaps.",
+        "Write a design bundle zip for one node or exact instance sublayer: nodes, variables, assets, reference render, context.md. Each 2x composite and the 1x reference is limited to 134,217,728 pixels: over it, a composite becomes a missing asset and the reference fails the bundle, as does a drawn source image over 33,554,432. Assets and renders render sequentially into one private temp spool per frame (unlinked on Unix, delete-on-close on Windows), read back length-checked into the zip; CLI Ctrl-C/SIGTERM cancels bounded writes and removes only its own .part, while MCP notifications/cancelled does not abort a running bundle; output, hashes and warnings are unchanged. When the user requests related component states, pass states=true to include their explicit variants and evidence gaps.",
         &[
             FILE,
             NODE,

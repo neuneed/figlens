@@ -19,7 +19,7 @@ The report records HEAD and dirty state, platform, explicit binary path/version/
 
 The script runs fresh CLI nodes and MCP initialization/first call for each repetition (default 5), then 10 warm tree/inspect/nodes calls per server. With an alternate input, A/B/A calls assert A returns the original JSON. With three frame IDs, sequential CLI, batch jobs 1/2/default and MCP bundles run three times each; entry bytes and manifest hashes must match by node ID, ignoring only `createdAt`. Every child command/request has a 60-second limit. Output includes raw timings, median/p95, serialized response sizes, per-child peak RSS via Unix `wait4`, and Linux MCP live RSS/lifetime high-water observations. The container section records cgroup current/lifetime peak and CPU/memory limits when available; it includes the Python harness, page cache and all children, not just the product. CLI timings include up to 1 ms wait polling. MCP peaks belong to the server lifetime, not a particular request; missing `/proc` observations are null. These measurements do not establish retained-object lifetimes or absence of a long-term leak.
 
-For stage evidence, the opt-in test `bundle::probe::stages` reads `FIGLENS_PROBE_FILE`/`FIGLENS_PROBE_NODE` (public fixture by default) and writes JSON to required `FIGLENS_PROBE_OUTPUT`. Run that exact ignored test under an external timeout, using a release-profile test binary. It measures open/inflate/schema, decode/preflight, Tree, REST expansion, image reads, SVG, raster/PNG, complete bundle (inclusive), and repacking its existing entry bytes. Stages retain predecessors, and high-water is cumulative. Repacking uses probe metadata; it isolates zip/hash/manifest cost, not another complete bundle. Never subtract inclusive timings to claim pure parser time. Repeat fresh processes and summarize raw stage samples before drawing conclusions.
+For stage evidence, the opt-in test `bundle::probe::stages` reads `FIGLENS_PROBE_FILE`/`FIGLENS_PROBE_NODE` (public fixture by default) and writes JSON to required `FIGLENS_PROBE_OUTPUT`. Run it under an external timeout with a release-profile test binary. It records `openInflateSchema` (ZIP open, canvas read, chunk inflations, schema decode), `decodePreflight` (`take_message` preflight and decode), `tree`, `restExpansion`, `imageRead`, `svg`, `rasterPng`, `completeBundleInclusive` (bundle preparation/rendering/staging and ZIP write, not outer open/Tree), and `packExistingEntries` (after entry read/decompress/hash; sort, manifest and ZIP write only). Earlier stages stay live except prepared/svg/png drop before `completeBundleInclusive`; `rssBytes` is end-of-stage VmRSS and `lifetimeHighWaterBytes` cumulative VmHWM. Never subtract inclusive timings for pure parser time. Repeat fresh processes and summarize raw samples.
 
 Record Docker image ID, CPU/memory limits, source commit/diff and binary hash alongside reports. Compare the same approved workload before and after a change. Investigate timing increases over both 5% and 1 ms, or RSS increases over both 5% and 16 MiB; these are review thresholds, not noise guarantees.
 
@@ -61,7 +61,7 @@ The community-design sample has 17,995,555 decompressed message bytes, 26,880 no
 
 Byte arrays use `Vec<u8>` rather than one `Value` per byte. Output on the public fixture and two held-out designs was identical.
 
-## Compact Kiwi fields (2026-12-29, #279)
+## Compact Kiwi fields (2026-12-29, #286)
 
 A decoded object holds its fields in `kiwi_schema::Fields`, an array sorted by name, not a `HashMap`; `Value` shrinks from 72 to 40 bytes. Allocate each array once at its size: shrinking left holes and a whole page took up to 1.5× as long. RSS per item fell from about 160 to 70 bytes on eleven designs. Release, Linux aarch64, 4 CPU, medians, `65c83918` → fields:
 
@@ -73,6 +73,34 @@ A decoded object holds its fields in `kiwi_schema::Fields`, an array sorted by n
 | `nodes`, whole page, 16.5M items | 3,417 → 2,887 | 2,800 → 1,232 |
 
 Output was identical (43 screens, timestamps aside).
+
+## Sequential bundle staging (2026-12-29)
+
+Within one bundle, images, SVG vectors, 2x composites and the reference render sequentially into
+one private spool per frame (0600; unlinked Unix, delete-on-close Windows) before the next render
+starts. Each staged member records offset/length; `pack` still sorts entries by path, reads each
+slice length-bounded/checked and writes the zip. One bitmap is live; cross-frame `--jobs`, entry
+order, dedupe, manifest hashes and missing-asset semantics stay unchanged. CLI single/batch
+install the binary signal handler after decoding: checks between renders and per 32 KiB ZIP
+chunk abort on SIGINT/SIGTERM, so an in-flight render or staging write finishes first; they
+drop the spool and remove only that output's `.part`, keeping old outputs and bystanders
+without scanning. No library handler. MCP `notifications/cancelled` does not abort a bundle;
+MCP direct exits (`process::exit` on signal/broken stdout) close the unnamed spool but leave
+`output::write`'s `.part`, as on main; no full cleanup.
+
+Mainline batch/filter-region timings predate sequential staging: Nucleus UI (172 frames, 12
+cores) 35 s → 8.5 s; largest frame 16391:2800 33.5 s → 5.9 s.
+
+**Measurement gap:** this checkout tracks only the original synthetic public fixture
+(`examples/first-success/design.fig`, 1,615 bytes). No authorized real non-synthetic `.fig` is
+available; ignored/private `samples/` were not read. Synthetic runs cannot establish real-file
+memory, latency or temp-disk effects, so the requested alternating release-baseline vs.
+this-version measurement of at least five rounds on a real file is still outstanding. With an
+approved real file, run `scripts/measure-baseline.py --binary <path> --fixture <file>
+--frames <ids>` for each release binary (`--binary` is required; `--repetitions` is 3–30,
+default 5 for node/MCP cases; with `--frames`, each bundle mode runs three times) and alternate
+the two binaries for at least five rounds. On Unix the spool is unlinked, so observe temp-disk
+use through filesystem accounting or `/proc/<pid>/fd`, not a directory listing.
 
 ## Baseline after #23/#24, 2026-10-26
 
@@ -114,13 +142,3 @@ Release build, Docker Linux aarch64, one run each, OS cache not flushed. On a wa
 Historical runs: 24 frames: 28.6 s as separate processes, 8.1 s with `--jobs 1`, 2.9 s with 4; 96 frames: 32.3 s / 12.2 s / 8.5 s with 1 / 4 / 12 jobs, peak memory 1.6 / 1.9 / 2.6 GiB (the decoded `.fig` is about 1.2 GiB of it).
 
 `export --frames` (2026-10-29, Docker aarch64 release): 60 small nodes of a 60 MB Community file, 1.05 s, 661 MB peak; one `export` 0.35 s, 532 MB.
-
-## Partial semantic metadata (2026-10-26)
-
-Compared clean `eb01fe3` with additive effective layout/property semantics and render diagnostics using fixed release binaries. Authorized Aurora plus held-out DashArt and the public fixture; Docker aarch64, 4 CPU/4 GiB, five first calls, ten warm calls per tool/server, three runs per three-frame bundle mode, 60-second child/request limit, no OS cache eviction. A reversed-order repeat checked initial threshold flags. Warm Aurora nodes consistently grew: 7.44→8.96 ms initially, 7.46→8.77 ms on repeat (+17.7%, +1.32 ms); the MCP envelope grew 183,370→286,574 bytes (+56.3%) with the new fields and provenance. This records an additive cost, not an isolated serialization attribution or speedup. Initial bundle/first-call flags did not persist; no peak rose by both 5% and 16 MiB. Public and held-out medians stayed below the >5% AND >1 ms review threshold.
-
-Nine selected frame/page/instance/component/set cases preserved existing fields and asset/reference bytes. CLI sequential, batch jobs 1/2/default and MCP bundles matched within each binary. Same-version Figma calibration is still absent. Fixed binary hashes, raw first/repeat observations, source-field evidence and limits are retained in ignored `samples/semantic-work/BATCH12.md`.
-
-### Post-review verification (2026-10-26)
-
-The reviewed candidate preserves swapped-child placement absence, includes drawn stroke/mask diagnostics, and excludes provenance from asset planning. Nine-case existing-field and asset/reference comparisons still pass. Two bounded Aurora runs (final→baseline, then baseline→final) observed CLI nodes medians +6.9–11.2%, first MCP nodes +10.5–16.7%, and warm nodes +0.75–2.40 ms; the nodes envelope remains +56.3%. Bundle timings were inconsistent: first-run medians ranged from −8.6% to +4.6%, while the repeat ranged from +3.2% to +27.9%. These observations do not isolate the cost of the fixes or establish a stable bundle regression; they do rule out claiming a general speedup. No peak crossed both the 5% and 16 MiB thresholds. Final binary `a70c93993d52fb8acadac042e70c3d55674c90a7dab0383360b83dd9c83ed8ef`, raw runs and comparisons are retained under ignored `samples/semantic-review/`; unrelated concurrent changes are excluded.

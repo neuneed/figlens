@@ -2,11 +2,14 @@
 //! with the REST-shaped structure, its variables, the original image fills, SVG vectors, 2x
 //! renders of composited images and a reference render, listed in `manifest.json`.
 
+use std::collections::hash_map::RandomState;
 use std::error::Error;
-use std::io::Write;
-use std::path::Path;
+use std::fs::File;
+use std::hash::{BuildHasher, Hasher};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use rayon::prelude::*;
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 
@@ -157,12 +160,204 @@ fn extension(media: &str) -> Option<&'static str> {
     }
 }
 
+struct Staged {
+    offset: u64,
+    size: usize,
+}
+
+enum FileContent {
+    Bytes(Vec<u8>),
+    Staged(Staged),
+}
+
 struct File_ {
     path: String,
-    bytes: Vec<u8>,
+    size: usize,
+    sha256: String,
+    content: FileContent,
     role: &'static str,
     media: &'static str,
     node: Option<String>,
+}
+
+impl File_ {
+    fn from_bytes(
+        path: String,
+        bytes: Vec<u8>,
+        role: &'static str,
+        media: &'static str,
+        node: Option<String>,
+    ) -> Self {
+        let size = bytes.len();
+        let sha256 = sha256(&bytes);
+        Self {
+            path,
+            size,
+            sha256,
+            content: FileContent::Bytes(bytes),
+            role,
+            media,
+            node,
+        }
+    }
+
+    fn staged(
+        path: String,
+        staged: Staged,
+        sha256: String,
+        role: &'static str,
+        media: &'static str,
+        node: Option<String>,
+    ) -> Self {
+        Self {
+            path,
+            size: staged.size,
+            sha256,
+            content: FileContent::Staged(staged),
+            role,
+            media,
+            node,
+        }
+    }
+}
+
+/// Holds bundle members between sequential rendering and ZIP writing in one private temporary
+/// spool per frame. On Unix the spool name is removed immediately after opening; on Windows the
+/// file is delete-on-close. The OS releases the spool when its handle closes, including on an
+/// unplanned process exit; output publication owns the sibling `.part` cleanup on normal unwind.
+struct Staging {
+    dir: PathBuf,
+    file: Option<File>,
+    end: u64,
+}
+
+impl Staging {
+    fn new() -> Self {
+        Self::in_dir(std::env::temp_dir())
+    }
+
+    fn in_dir(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            file: None,
+            end: 0,
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<Staged, Box<dyn Error>> {
+        if self.file.is_none() {
+            self.file = Some(open_spool(&self.dir)?);
+        }
+        let file = self.file.as_mut().expect("spool opened");
+        let offset = self.end;
+        file.write_all(bytes)?;
+        self.end = self
+            .end
+            .checked_add(bytes.len() as u64)
+            .ok_or("bundle staging spool is too large")?;
+        Ok(Staged {
+            offset,
+            size: bytes.len(),
+        })
+    }
+
+    /// Reads one staged slice back bounded by its declared length and checks the whole slice
+    /// arrived, without consuming a later member in the shared spool.
+    fn copy_to(
+        &mut self,
+        staged: &Staged,
+        out: &mut impl Write,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), Box<dyn Error>> {
+        let Some(file) = self.file.as_mut() else {
+            return Err(std::io::Error::other("staged bundle member has no spool").into());
+        };
+        file.seek(SeekFrom::Start(staged.offset))?;
+        let mut reader = file.take(staged.size as u64);
+        let mut buffer = vec![0u8; WRITE_CHUNK];
+        let mut copied = 0usize;
+        while copied < staged.size {
+            check_cancel(cancel)?;
+            let want = (staged.size - copied).min(buffer.len());
+            let read = reader.read(&mut buffer[..want])?;
+            if read == 0 {
+                return Err(std::io::Error::other(format!(
+                    "staged bundle member length changed: expected {} bytes, read {copied}",
+                    staged.size
+                ))
+                .into());
+            }
+            out.write_all(&buffer[..read])?;
+            copied += read;
+        }
+        if reader.limit() != 0 {
+            return Err(std::io::Error::other("staged bundle member length check failed").into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x100;
+#[cfg(windows)]
+const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+
+/// Opens the frame's sole spool once with a random, process-unique name. A collision is reported
+/// instead of retrying other names blindly.
+fn open_spool(dir: &Path) -> Result<File, Box<dyn Error>> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nonce = RandomState::new().build_hasher().finish();
+    let path = dir.join(format!(
+        "figlens-bundle-{}-{id}-{nonce:016x}.tmp",
+        std::process::id()
+    ));
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // DELETE access plus FILE_FLAG_DELETE_ON_CLOSE removes the name when the last handle
+        // closes, including when the process exits without unwinding.
+        open.access_mode(
+            windows_sys::Win32::Storage::FileSystem::DELETE | 0x8000_0000 | 0x4000_0000,
+        )
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_ATTRIBUTE_TEMPORARY);
+    }
+    let file = open.open(&path)?;
+    #[cfg(unix)]
+    if let Err(error) = std::fs::remove_file(&path) {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(error.into());
+    }
+    Ok(file)
+}
+
+const WRITE_CHUNK: usize = 32 * 1024;
+
+fn check_cancel(cancel: Option<&AtomicBool>) -> Result<(), Box<dyn Error>> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(crate::FigError::new(crate::ErrorKind::Cancelled, "bundle interrupted").into());
+    }
+    Ok(())
+}
+
+fn write_chunks(
+    out: &mut impl Write,
+    bytes: &[u8],
+    cancel: Option<&AtomicBool>,
+) -> Result<(), Box<dyn Error>> {
+    for chunk in bytes.chunks(WRITE_CHUNK) {
+        check_cancel(cancel)?;
+        out.write_all(chunk)?;
+    }
+    Ok(())
 }
 
 /// Writes the design bundle for frame `root` of the `.fig` at `fig` as a zip at `out`, named
@@ -178,7 +373,7 @@ pub fn write(
     root: &str,
     out: &Path,
 ) -> Result<Vec<String>, Box<dyn Error>> {
-    write_with_states(tree, fig, decoded, file_key, name, root, out, false)
+    write_with_states_until(tree, fig, decoded, file_key, name, root, out, false, None)
 }
 
 /// `write` with an optional related-variant inventory from the same effective document.
@@ -193,7 +388,37 @@ pub fn write_with_states(
     out: &Path,
     include_states: bool,
 ) -> Result<Vec<String>, Box<dyn Error>> {
+    write_with_states_until(
+        tree,
+        fig,
+        decoded,
+        file_key,
+        name,
+        root,
+        out,
+        include_states,
+        None,
+    )
+}
+
+/// `write_with_states` with an optional cancellation flag polled between renders and bounded
+/// write chunks. The caller owns any signal handler; the library never installs one. Cancellation
+/// returns `Cancelled` before publication, preserving existing output and cleaning the owned part.
+#[allow(clippy::too_many_arguments)]
+pub fn write_with_states_until(
+    tree: &Tree,
+    fig: &Path,
+    decoded: Option<Stamp>,
+    file_key: Option<&str>,
+    name: Option<&str>,
+    root: &str,
+    out: &Path,
+    include_states: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<String>, Box<dyn Error>> {
+    check_cancel(cancel)?;
     let prepared = Prepared::new(tree, fig, root)?;
+    check_cancel(cancel)?;
     let rendered = prepared.node();
     let mut doc = prepared.document.clone();
     strip(&mut doc);
@@ -209,31 +434,46 @@ pub fn write_with_states(
     let images = &prepared.images;
     let lookup = |h: &str| images.get(h).cloned();
 
+    let mut staging = Staging::new();
     let mut files: Vec<File_> = Vec::new();
     let mut mapping = Vec::new();
     let mut missing = Vec::new();
     let mut add_asset = |key: String,
                          node: &str,
-                         bytes: Vec<u8>,
+                         bytes: &[u8],
                          media: &'static str,
                          ext: &str,
-                         files: &mut Vec<File_>| {
-        let path = format!("assets/{}.{ext}", sha256(&bytes));
+                         files: &mut Vec<File_>|
+     -> Result<(), Box<dyn Error>> {
+        check_cancel(cancel)?;
+        let digest = sha256(bytes);
+        let path = format!("assets/{digest}.{ext}");
         mapping.push(json!({ "key": key, "nodeId": node, "path": path }));
         if !files.iter().any(|f| f.path == path) {
-            files.push(File_ {
+            let staged = staging.write(bytes)?;
+            files.push(File_::staged(
                 path,
-                bytes,
-                role: "asset",
+                staged,
+                digest,
+                "asset",
                 media,
-                node: Some(node.to_owned()),
-            });
+                Some(node.to_owned()),
+            ));
         }
+        Ok(())
     };
     for (key, node) in &plan.images {
+        check_cancel(cancel)?;
         match images.get(key) {
             Some(bytes) => match extension(render::media_type(bytes)) {
-                Some(ext) => add_asset(key.clone(), node, bytes.clone(), render::media_type(bytes), ext, &mut files),
+                Some(ext) => add_asset(
+                    key.clone(),
+                    node,
+                    bytes,
+                    render::media_type(bytes),
+                    ext,
+                    &mut files,
+                )?,
                 None => missing.push(json!({ "key": key, "nodeId": node, "error": "unsupported image format" })),
             },
             None => missing.push(json!({ "key": key, "nodeId": node, "error": format!("images/{key} is not in the .fig") })),
@@ -242,26 +482,21 @@ pub fn write_with_states(
     // Background blurs a render's budget left out, over every render of this bundle.
     let mut dropped = Vec::new();
     for id in &plan.vectors {
+        check_cancel(cancel)?;
         let key = format!("node:{id}");
         let n = find(rendered, id).ok_or("vector vanished")?;
         match render::render_bounds(n) {
             Some(area) => {
                 let (svg, left_out) = Svg::new(tree, &lookup).document_reporting(n, area, 1.0);
                 dropped.extend(left_out);
-                add_asset(
-                    key,
-                    id,
-                    svg.into_bytes(),
-                    "image/svg+xml",
-                    "svg",
-                    &mut files,
-                );
+                add_asset(key, id, svg.as_bytes(), "image/svg+xml", "svg", &mut files)?;
             }
             None => missing.push(json!({ "key": key, "nodeId": id, "error": "nothing to render" })),
         }
     }
-    // Rasterizing dominates a bundle (filters at 2x), and each render is independent: draw them
-    // in parallel, then add them in plan order so the bundle stays the same.
+    // Render composites one at a time and stage each PNG before rendering the next, so only one
+    // composite bitmap is live at once. Staging follows plan order; pack still sorts entries by
+    // path, as before.
     let area = render::export_area(rendered).ok_or_else(|| crate::FigError::new(crate::ErrorKind::UnsupportedNode, format!(
         "node {root} is unsupported for bundle: no drawable bounds; inspect the node and select a sized drawable layer"
     )))?;
@@ -271,55 +506,49 @@ pub fn write_with_states(
         area[3] - area[1],
         &format!("bundle reference for node {root}"),
     )?;
-    let (renders, reference) = rayon::join(
-        || {
-            plan.composites
-                .par_iter()
-                .map(|id| {
-                    let n = find(rendered, id).ok_or("composite vanished")?;
-                    Ok::<_, String>(
-                        render::render_bounds(n)
-                            .ok_or_else(|| "nothing to render".to_owned())
-                            .and_then(|area| {
-                                render::checked_bundle_pixel_size(
-                                    (area[2] - area[0]) * 2.0,
-                                    (area[3] - area[1]) * 2.0,
-                                    &format!("bundle composite {id} at 2x"),
-                                )?;
-                                let (svg, left_out) = Svg::new(tree, &lookup)
-                                    .for_raster()
-                                    .document_reporting(n, area, 2.0);
-                                render::encode_png(&prepared.pixmap(&svg)?)
-                                    .map(|png| (png, left_out))
-                            }),
-                    )
-                })
-                .collect::<Result<Vec<_>, _>>()
-        },
-        || {
-            let (svg, left_out) = prepared.export_svg_reporting(tree, area, 1.0, false);
-            render::encode_png(&prepared.pixmap(&svg)?).map(|png| (png, left_out))
-        },
-    );
-    for (id, png) in plan.composites.iter().zip(renders?) {
+    for id in &plan.composites {
+        check_cancel(cancel)?;
         let key = format!("render:{id}");
-        match png {
+        let n = find(rendered, id).ok_or("composite vanished")?;
+        let result: Result<(Vec<u8>, Vec<String>), String> = (|| {
+            let area = render::render_bounds(n).ok_or_else(|| "nothing to render".to_owned())?;
+            render::checked_bundle_pixel_size(
+                (area[2] - area[0]) * 2.0,
+                (area[3] - area[1]) * 2.0,
+                &format!("bundle composite {id} at 2x"),
+            )?;
+            let (svg, left_out) = Svg::new(tree, &lookup)
+                .for_raster()
+                .document_reporting(n, area, 2.0);
+            render::encode_png(&prepared.pixmap(&svg)?).map(|png| (png, left_out))
+        })();
+        check_cancel(cancel)?;
+        match result {
             Ok((bytes, left_out)) => {
                 dropped.extend(left_out);
-                add_asset(key, id, bytes, "image/png", "png", &mut files);
+                add_asset(key, id, &bytes, "image/png", "png", &mut files)?;
             }
             Err(e) => missing.push(json!({ "key": key, "nodeId": id, "error": e })),
         }
     }
-    let (reference, left_out) = reference?;
-    dropped.extend(left_out);
-    files.push(File_ {
-        path: "references/screen.png".into(),
-        bytes: reference,
-        role: "reference",
-        media: "image/png",
-        node: Some(root.to_owned()),
-    });
+    check_cancel(cancel)?;
+    let reference = {
+        let (svg, left_out) = prepared.export_svg_reporting(tree, area, 1.0, false);
+        dropped.extend(left_out);
+        render::encode_png(&prepared.pixmap(&svg)?)?
+    };
+    check_cancel(cancel)?;
+    let reference_sha = sha256(&reference);
+    let staged = staging.write(&reference)?;
+    drop(reference);
+    files.push(File_::staged(
+        "references/screen.png".into(),
+        staged,
+        reference_sha,
+        "reference",
+        "image/png",
+        Some(root.to_owned()),
+    ));
 
     files.push(json_file("design/nodes.json", &doc, "structure"));
     files.push(json_file("design/variables.json", &vars, "variables"));
@@ -371,9 +600,13 @@ pub fn write_with_states(
         states.as_ref(),
     )));
     // Checked after the asset reads, so it also covers a save while bundling.
+    check_cancel(cancel)?;
     let source_sha256 = decoded.map(|stamp| source_sha256(fig, stamp));
+    check_cancel(cancel)?;
     pack(
         files,
+        staging,
+        cancel,
         file_key,
         source_sha256,
         root,
@@ -521,29 +754,31 @@ pub(crate) fn fonts(document: &Json) -> Json {
 }
 
 fn json_file(path: &str, v: &Json, role: &'static str) -> File_ {
-    File_ {
-        path: path.into(),
-        bytes: serde_json::to_vec(v).unwrap_or_default(),
+    File_::from_bytes(
+        path.into(),
+        serde_json::to_vec(v).unwrap_or_default(),
         role,
-        media: "application/json",
-        node: None,
-    }
+        "application/json",
+        None,
+    )
 }
 
 fn prompt(text: String) -> File_ {
-    File_ {
-        path: "context.md".into(),
-        bytes: text.into_bytes(),
-        role: "prompt",
-        media: "text/markdown",
-        node: None,
-    }
+    File_::from_bytes(
+        "context.md".into(),
+        text.into_bytes(),
+        "prompt",
+        "text/markdown",
+        None,
+    )
 }
 
 /// Writes `files` and their manifest as the bundle zip.
 #[allow(clippy::too_many_arguments)]
 fn pack(
     mut files: Vec<File_>,
+    mut staging: Staging,
+    cancel: Option<&AtomicBool>,
     file_key: Option<&str>,
     source_sha256: Option<Option<String>>,
     root: &str,
@@ -575,8 +810,8 @@ fn pack(
             "prompt": "context.md",
         },
         "files": files.iter().map(|f| json!({
-            "path": f.path, "role": f.role, "mediaType": f.media, "size": f.bytes.len(),
-            "sha256": sha256(&f.bytes), "nodeId": f.node,
+            "path": f.path, "role": f.role, "mediaType": f.media, "size": f.size,
+            "sha256": f.sha256, "nodeId": f.node,
         })).collect::<Vec<_>>(),
         "warnings": warnings.iter().cloned().chain([
             "Read from a saved .fig (File > Save local copy), not a live Figma session; the reference render and SVG assets are figlens's own rendering, not Figma's. Font binaries are not included.".to_owned(),
@@ -589,18 +824,40 @@ fn pack(
         manifest["root"]["states"] = json!("design/states.json");
     }
 
-    crate::output::write(fig, out, |file| {
+    check_cancel(cancel)?;
+    crate::output::write_until(fig, out, cancel, |file| {
         let mut w = zip::ZipWriter::new(file);
         let opts = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated);
+        check_cancel(cancel)?;
         w.start_file("manifest.json", opts)?;
-        w.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
-        for f in &files {
+        write_chunks(&mut w, &serde_json::to_vec_pretty(&manifest)?, cancel)?;
+        for f in &mut files {
+            check_cancel(cancel)?;
             w.start_file(f.path.as_str(), opts)?;
-            w.write_all(&f.bytes)?;
+            match &mut f.content {
+                FileContent::Bytes(bytes) => write_chunks(&mut w, bytes, cancel)?,
+                FileContent::Staged(staged) => {
+                    staging.copy_to(staged, &mut w, cancel)?;
+                }
+            }
         }
+        check_cancel(cancel)?;
         w.finish()?;
+        check_cancel(cancel)?;
         Ok(())
+    })
+    .map_err(|error| {
+        if matches!(
+            error
+                .downcast_ref::<crate::FigError>()
+                .map(crate::FigError::kind),
+            Some(crate::ErrorKind::Cancelled)
+        ) {
+            crate::FigError::new(crate::ErrorKind::Cancelled, "bundle interrupted").into()
+        } else {
+            error
+        }
     })
 }
 
@@ -848,6 +1105,497 @@ fn now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
+
+    fn temp_names(dir: &Path) -> Vec<std::ffi::OsString> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    }
+
+    struct BundleEntries {
+        names: Vec<String>,
+        manifest: Vec<u8>,
+        entries: Vec<(String, Vec<u8>)>,
+    }
+
+    fn bundle_entries(path: &Path) -> BundleEntries {
+        let mut zip = crate::open_zip(path).unwrap();
+        let names: Vec<String> = zip
+            .file_names()
+            .map(|name| name.unwrap().into_owned())
+            .collect();
+        let mut manifest: Json =
+            serde_json::from_reader(zip.by_name("manifest.json").unwrap()).unwrap();
+        manifest.as_object_mut().unwrap().remove("createdAt");
+        let manifest = serde_json::to_vec(&manifest).unwrap();
+        let mut entries = Vec::new();
+        for name in &names[1..] {
+            let mut bytes = Vec::new();
+            zip.by_name(name).unwrap().read_to_end(&mut bytes).unwrap();
+            entries.push((name.clone(), bytes));
+        }
+        BundleEntries {
+            names,
+            manifest,
+            entries,
+        }
+    }
+
+    #[test]
+    fn one_private_spool_holds_slices_and_leaves_bystanders_alone() {
+        let dir = crate::test_support::TestDir::new();
+        let root = dir.join("");
+        let bystander = dir.join("figlens-bundle-keep.tmp");
+        std::fs::write(&bystander, b"keep").unwrap();
+        let before = temp_names(&root);
+        let mut staging = Staging::in_dir(root.clone());
+        assert!(staging.file.is_none(), "the spool opens lazily");
+        let first = staging.write(b"private asset bytes").unwrap();
+        assert_eq!(
+            (first.offset, first.size),
+            (0, b"private asset bytes".len())
+        );
+        let second = staging.write(b"second member").unwrap();
+        assert_eq!(second.offset, b"private asset bytes".len() as u64);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let metadata = staging.file.as_ref().unwrap().metadata().unwrap();
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+            assert_eq!(metadata.nlink(), 0, "spool must be unlinked");
+            // The name is gone while the handle is still open.
+            assert_eq!(temp_names(&root), before);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let spool = staging.file.as_ref().unwrap().metadata().unwrap();
+            let spool_id = (spool.dev(), spool.ino());
+            let mut spool_fds = Vec::new();
+            for entry in std::fs::read_dir("/proc/self/fd").unwrap().flatten() {
+                let Ok(metadata) = std::fs::metadata(entry.path()) else {
+                    continue;
+                };
+                if (metadata.dev(), metadata.ino()) == spool_id {
+                    spool_fds.push(std::fs::read_link(entry.path()).unwrap_or_default());
+                }
+            }
+            assert_eq!(
+                spool_fds.len(),
+                1,
+                "one spool handle per frame: {spool_fds:?}"
+            );
+        }
+        let mut first_bytes = Vec::new();
+        staging.copy_to(&first, &mut first_bytes, None).unwrap();
+        assert_eq!(first_bytes, b"private asset bytes");
+        let mut second_bytes = Vec::new();
+        staging.copy_to(&second, &mut second_bytes, None).unwrap();
+        assert_eq!(second_bytes, b"second member");
+        drop(staging);
+        assert_eq!(temp_names(&root), before);
+        assert_eq!(std::fs::read(&bystander).unwrap(), b"keep");
+        // A missing staging folder fails without creating anything.
+        let missing = dir.join("missing");
+        assert!(Staging::in_dir(missing.clone()).write(b"bytes").is_err());
+        assert!(!missing.exists());
+        // The production entry point stages in the system temp directory too.
+        let mut production = Staging::new();
+        let staged = production.write(b"system temp").unwrap();
+        assert_eq!(staged.size, b"system temp".len());
+    }
+
+    #[test]
+    fn spool_read_is_length_bounded_and_rejects_short_reads() {
+        let dir = crate::test_support::TestDir::new();
+        let mut staging = Staging::in_dir(dir.join(""));
+        let first = staging.write(b"aaaa").unwrap();
+        let second = staging.write(b"bbbbbbbb").unwrap();
+        let mut prefix = Vec::new();
+        staging
+            .copy_to(
+                &Staged {
+                    offset: first.offset,
+                    size: 2,
+                },
+                &mut prefix,
+                None,
+            )
+            .unwrap();
+        assert_eq!(prefix, b"aa");
+        let mut exact = Vec::new();
+        staging.copy_to(&second, &mut exact, None).unwrap();
+        assert_eq!(exact, b"bbbbbbbb");
+        let mut short = Vec::new();
+        let error = staging
+            .copy_to(
+                &Staged {
+                    offset: second.offset,
+                    size: 9,
+                },
+                &mut short,
+                None,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("length changed"), "{error}");
+        assert_eq!(short, b"bbbbbbbb");
+        // A member beyond the spool end cannot read a later or earlier slice.
+        let mut beyond = Vec::new();
+        assert!(
+            staging
+                .copy_to(
+                    &Staged {
+                        offset: second.offset + 8,
+                        size: 1
+                    },
+                    &mut beyond,
+                    None,
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn staged_bundle_keeps_manifest_hashes_sizes_and_entry_order() {
+        use std::io::Read;
+        let fig = Path::new("examples/first-success/design.fig");
+        let mut doc = crate::Document::open(fig).unwrap();
+        let message = doc.take_message().unwrap();
+        let dir = crate::test_support::TestDir::new();
+        let out = dir.join("bundle.zip");
+        write(&Tree::new(&message), fig, None, None, None, "0:1", &out).unwrap();
+        let mut zip = crate::open_zip(&out).unwrap();
+        let names: Vec<String> = zip
+            .file_names()
+            .map(|name| name.unwrap().into_owned())
+            .collect();
+        assert_eq!(names.first().map(String::as_str), Some("manifest.json"));
+        let manifest: Json =
+            serde_json::from_reader(zip.by_name("manifest.json").unwrap()).unwrap();
+        let listed = manifest["files"].as_array().unwrap();
+        let paths: Vec<&str> = listed
+            .iter()
+            .map(|file| file["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(&names[1..], paths.as_slice());
+        assert_eq!(paths, {
+            let mut sorted = paths.clone();
+            sorted.sort_unstable();
+            sorted
+        });
+        for file in listed {
+            let path = file["path"].as_str().unwrap();
+            let mut bytes = Vec::new();
+            zip.by_name(path).unwrap().read_to_end(&mut bytes).unwrap();
+            assert_eq!(file["size"], bytes.len(), "{path}");
+            assert_eq!(file["sha256"], sha256(&bytes), "{path}");
+        }
+    }
+
+    #[test]
+    fn staged_assets_stream_through_pack_in_chunks() {
+        let dir = crate::test_support::TestDir::new();
+        let bytes: Vec<u8> = (0..200_000u32)
+            .map(|i| ((i * 31 + 7) % 251) as u8)
+            .collect();
+        let digest = sha256(&bytes);
+        let mut staging = Staging::in_dir(dir.join(""));
+        let staged = staging.write(&bytes).unwrap();
+        let files = vec![File_::staged(
+            "assets/big.bin".into(),
+            staged,
+            digest.clone(),
+            "asset",
+            "application/octet-stream",
+            Some("1:1".into()),
+        )];
+        let out = dir.join("stream.zip");
+        pack(
+            files,
+            staging,
+            None,
+            None,
+            None,
+            "1:1",
+            "Stream",
+            &[],
+            &dir.join("missing.fig"),
+            &out,
+        )
+        .unwrap();
+        let mut zip = crate::open_zip(&out).unwrap();
+        let manifest: Json =
+            serde_json::from_reader(zip.by_name("manifest.json").unwrap()).unwrap();
+        assert_eq!(manifest["files"].as_array().unwrap().len(), 1);
+        assert_eq!(manifest["files"][0]["path"], "assets/big.bin");
+        assert_eq!(manifest["files"][0]["size"], bytes.len());
+        assert_eq!(manifest["files"][0]["sha256"], digest);
+        let mut read = Vec::new();
+        zip.by_name("assets/big.bin")
+            .unwrap()
+            .read_to_end(&mut read)
+            .unwrap();
+        assert_eq!(read, bytes);
+        assert_eq!(temp_names(&dir.join("")), vec!["stream.zip"]);
+    }
+
+    #[test]
+    fn bundle_preserves_missing_images_and_dedupes_staged_assets_in_plan_order() {
+        use kiwi_schema::Value as K;
+        use std::collections::HashMap;
+        use std::io::Write;
+        let obj = |fields: Vec<(&'static str, K<'static>)>| {
+            K::Object("Test", fields.into_iter().collect())
+        };
+        let size =
+            |width: f32, height: f32| obj(vec![("x", K::Float(width)), ("y", K::Float(height))]);
+        let image_paint = |hash: &'static str| {
+            K::Array(vec![obj(vec![
+                ("type", K::Enum("PaintType", "IMAGE")),
+                ("image", obj(vec![("hash", K::String(hash.into()))])),
+                ("visible", K::Bool(true)),
+                ("opacity", K::Float(1.0)),
+                ("blendMode", K::Enum("BlendMode", "NORMAL")),
+            ])])
+        };
+        let frame = obj(vec![
+            ("type", K::Enum("NodeType", "FRAME")),
+            ("name", K::String("Example".into())),
+            ("size", size(32.0, 32.0)),
+        ]);
+        let composite = obj(vec![
+            ("type", K::Enum("NodeType", "RECTANGLE")),
+            ("name", K::String("Composite".into())),
+            ("size", size(16.0, 16.0)),
+            ("fillPaints", image_paint("present")),
+            ("blendMode", K::Enum("BlendMode", "MULTIPLY")),
+        ]);
+        let duplicate = obj(vec![
+            ("type", K::Enum("NodeType", "RECTANGLE")),
+            ("name", K::String("Duplicate".into())),
+            ("size", size(16.0, 16.0)),
+            ("fillPaints", image_paint("duplicate")),
+        ]);
+        let missing = obj(vec![
+            ("type", K::Enum("NodeType", "RECTANGLE")),
+            ("name", K::String("Missing".into())),
+            ("size", size(16.0, 16.0)),
+            ("fillPaints", image_paint("absent")),
+        ]);
+        let tree = Tree {
+            nodes: HashMap::from([
+                ("1:1".into(), &frame),
+                ("1:2".into(), &composite),
+                ("1:3".into(), &duplicate),
+                ("1:4".into(), &missing),
+            ])
+            .into(),
+            children: HashMap::from([(
+                "1:1".into(),
+                vec!["1:2".into(), "1:3".into(), "1:4".into()],
+            )]),
+            blobs: Vec::new().into(),
+        };
+        let dir = crate::test_support::TestDir::new();
+        let fig = dir.join("input.fig");
+        let png = crate::render::png(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2" fill="red"/></svg>"#,
+        )
+        .unwrap();
+        let mut archive = zip::ZipWriter::new(std::fs::File::create(&fig).unwrap());
+        for name in ["images/present", "images/duplicate"] {
+            archive
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            archive.write_all(&png).unwrap();
+        }
+        archive.finish().unwrap();
+        let out = dir.join("bundle.zip");
+        let warnings = write(&tree, &fig, None, None, None, "1:1", &out).unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("Missing asset absent at node 1:4:")
+                && warnings[0].contains("images/absent is not in the .fig"),
+            "{warnings:?}"
+        );
+        let mut zip = crate::open_zip(&out).unwrap();
+        let manifest: Json =
+            serde_json::from_reader(zip.by_name("manifest.json").unwrap()).unwrap();
+        let missing_json: Json =
+            serde_json::from_reader(zip.by_name("missing-assets.json").unwrap()).unwrap();
+        assert_eq!(
+            missing_json,
+            json!([{ "key": "absent", "nodeId": "1:4", "error": "images/absent is not in the .fig" }])
+        );
+        let assets: Json = serde_json::from_reader(zip.by_name("assets.json").unwrap()).unwrap();
+        let entries = assets.as_array().unwrap();
+        let path_of = |key: &str| {
+            entries
+                .iter()
+                .find(|entry| entry["key"] == key)
+                .unwrap_or_else(|| panic!("missing mapping {key}"))["path"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let present = path_of("present");
+        let duplicate = path_of("duplicate");
+        let composite_key = path_of("render:1:2");
+        assert_eq!(present, duplicate, "equal bytes share one asset entry");
+        assert_eq!(present, format!("assets/{}.png", sha256(&png)));
+        assert!(entries.iter().all(|entry| entry["key"] != "absent"));
+        let files = manifest["files"].as_array().unwrap();
+        let paths: Vec<&str> = files
+            .iter()
+            .map(|file| file["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            paths.iter().filter(|path| **path == present).count(),
+            1,
+            "deduped asset is stored once: {paths:?}"
+        );
+        assert_eq!(
+            paths.iter().filter(|path| **path == composite_key).count(),
+            1
+        );
+        assert_eq!(paths, {
+            let mut sorted = paths.clone();
+            sorted.sort_unstable();
+            sorted
+        });
+        assert!(zip.by_name(&composite_key).is_ok());
+        assert!(zip.by_name("references/screen.png").is_ok());
+        for file in files {
+            let path = file["path"].as_str().unwrap();
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut zip.by_name(path).unwrap(), &mut bytes).unwrap();
+            assert_eq!(file["size"], bytes.len(), "{path}");
+            assert_eq!(file["sha256"], sha256(&bytes), "{path}");
+        }
+    }
+
+    #[test]
+    fn failed_bundle_preserves_old_output_and_cleans_its_part_file() {
+        let fig = Path::new("examples/first-success/design.fig");
+        let mut doc = crate::Document::open(fig).unwrap();
+        let message = doc.take_message().unwrap();
+        let tree = Tree::new(&message);
+        let dir = crate::test_support::TestDir::new();
+        let out = dir.join("bundle.zip");
+        std::fs::write(&out, b"old bundle").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let mut permissions = std::fs::metadata(&out).unwrap().permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&out, permissions).unwrap();
+        }
+        let error = write(&tree, fig, None, None, None, "0:1", &out)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("read-only"), "{error}");
+        assert_eq!(std::fs::read(&out).unwrap(), b"old bundle");
+        assert_eq!(temp_names(&dir.join("")), vec!["bundle.zip"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let mut permissions = std::fs::metadata(&out).unwrap().permissions();
+            permissions.set_readonly(false);
+            std::fs::set_permissions(&out, permissions).unwrap();
+        }
+
+        // A directory destination fails at publication after staging too, without leftovers.
+        let directory = dir.join("directory.zip");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join("owner"), b"keep").unwrap();
+        assert!(write(&tree, fig, None, None, None, "0:1", &directory).is_err());
+        assert_eq!(std::fs::read(directory.join("owner")).unwrap(), b"keep");
+        let mut names = temp_names(&dir.join(""));
+        names.retain(|name| name != "directory.zip");
+        assert_eq!(names, vec!["bundle.zip"]);
+    }
+
+    #[test]
+    fn cancelled_bundle_preserves_old_output_and_bystander_parts() {
+        let fig = Path::new("examples/first-success/design.fig");
+        let mut doc = crate::Document::open(fig).unwrap();
+        let message = doc.take_message().unwrap();
+        let tree = Tree::new(&message);
+        let dir = crate::test_support::TestDir::new();
+        let out = dir.join("bundle.zip");
+        std::fs::write(&out, b"old bundle").unwrap();
+        let other_part = dir.join(".figlens-999999999-0.part");
+        std::fs::write(&other_part, b"another writer").unwrap();
+        let cancel = AtomicBool::new(true);
+        let error = write_with_states_until(
+            &tree,
+            fig,
+            None,
+            None,
+            None,
+            "0:1",
+            &out,
+            false,
+            Some(&cancel),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("bundle interrupted"), "{error}");
+        assert_eq!(std::fs::read(&out).unwrap(), b"old bundle");
+        assert_eq!(std::fs::read(&other_part).unwrap(), b"another writer");
+        assert_eq!(
+            temp_names(&dir.join("")),
+            vec![
+                std::ffi::OsString::from(".figlens-999999999-0.part"),
+                std::ffi::OsString::from("bundle.zip"),
+            ]
+        );
+    }
+
+    #[test]
+    fn concurrent_bundles_have_identical_entries_and_no_staging_collisions() {
+        let fig = Path::new("examples/first-success/design.fig");
+        let dir = crate::test_support::TestDir::new();
+        let serial = dir.join("serial.zip");
+        {
+            let mut doc = crate::Document::open(fig).unwrap();
+            let message = doc.take_message().unwrap();
+            write(&Tree::new(&message), fig, None, None, None, "0:1", &serial).unwrap();
+        }
+        let expected = bundle_entries(&serial);
+        let outputs: Vec<_> = (0..4)
+            .map(|i| dir.join(&format!("parallel-{i}.zip")))
+            .collect();
+        std::thread::scope(|scope| {
+            for out in &outputs {
+                scope.spawn(move || {
+                    let mut doc = crate::Document::open(fig).unwrap();
+                    let message = doc.take_message().unwrap();
+                    write(&Tree::new(&message), fig, None, None, None, "0:1", out).unwrap();
+                });
+            }
+        });
+        for out in &outputs {
+            let actual = bundle_entries(out);
+            assert_eq!(actual.names, expected.names);
+            assert_eq!(actual.manifest, expected.manifest);
+            assert_eq!(actual.entries, expected.entries);
+        }
+        assert_eq!(temp_names(&dir.join("")).len(), 5);
+    }
 
     /// The fixture's manifest `source` when bundled with `decoded(stamp)` as its decode stamp.
     fn source_with(decoded: impl FnOnce(Stamp) -> Option<Stamp>) -> Json {

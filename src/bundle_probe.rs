@@ -77,17 +77,19 @@ fn stages() {
             "prompt" => "prompt",
             _ => "metadata",
         };
-        files.push(File_ {
-            path: path.into(),
+        files.push(File_::from_bytes(
+            path.into(),
             bytes,
             role,
-            media: "application/octet-stream",
-            node: None,
-        });
+            "application/octet-stream",
+            None,
+        ));
     }
     stage("packExistingEntries", &mut rows, || {
         pack(
             files,
+            Staging::new(),
+            None,
             None,
             None,
             &node,
@@ -100,6 +102,6 @@ fn stages() {
     });
     std::fs::write(output, serde_json::to_vec_pretty(&json!({
         "file": file, "node": node, "stages": rows,
-        "boundaries": "Sequential stages retain predecessors; high-water is cumulative. completeBundleInclusive repeats preparation/rendering. packExistingEntries isolates zip/hash/manifest work using the real entry bytes, with probe metadata. No subtraction estimates."
+        "boundaries": "Sequential stages retain predecessors except prepared/svg/png are dropped before completeBundleInclusive; rssBytes is end-of-stage VmRSS and lifetimeHighWaterBytes is cumulative VmHWM. openInflateSchema includes ZIP open, canvas read, both chunk inflations and schema decode; decodePreflight is take_message preflight plus decode. completeBundleInclusive repeats bundle preparation/rendering/staging and ZIP writing, not Document::open or Tree. packExistingEntries runs after entries were read, decompressed and hashed and times only sorting, manifest build/serialization and ZIP writing over in-memory bytes, not hashing or a full bundle. No subtraction estimates."
     })).unwrap()).unwrap();
 }
