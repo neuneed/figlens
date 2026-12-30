@@ -3010,6 +3010,18 @@ fn variables_and_images_come_from_the_linked_style_as_in_nodes() {
         let fields = vec![("fillPaints", solid(40)), ("styleIdForFill", style)];
         node(id, Some(3), "RECTANGLE", "Layer", fields)
     };
+    // Effects bind a color as paints do.
+    let effect_style = |id, effects| {
+        let fields = vec![
+            ("styleType", K::Enum("StyleType", "EFFECT")),
+            ("effects", effects),
+        ];
+        node(id, Some(1), "RECTANGLE", "Style", fields)
+    };
+    let shadowed = |id, style| {
+        let fields = vec![("effects", solid(40)), ("styleIdForEffect", local(style))];
+        node(id, Some(3), "RECTANGLE", "Shadowed", fields)
+    };
     let row = |sid: u32, style: K<'static>, paints: Option<K<'static>>| {
         let mut fields = vec![("styleID", K::UInt(sid)), ("styleIdForFill", style)];
         fields.extend(paints.map(|p| ("fillPaints", p)));
@@ -3043,6 +3055,8 @@ fn variables_and_images_come_from_the_linked_style_as_in_nodes() {
             style(13, image("new"), vec![]),
             style(14, solid(43), copy("v1")),
             style(15, solid(42), copy("v2")),
+            effect_style(16, solid(41)),
+            effect_style(17, plain()),
             variable(40),
             variable(41),
             variable(42),
@@ -3074,6 +3088,10 @@ fn variables_and_images_come_from_the_linked_style_as_in_nodes() {
                     ("fillGeometry", K::Array(regions)),
                 ],
             ),
+            shadowed(28, 16),
+            shadowed(29, 17),
+            // Not in this file, so the stored effect stays.
+            shadowed(31, 99),
             instance(30, 2, "Use", 3, vec![]),
         ]),
     )]);
@@ -3100,6 +3118,9 @@ fn variables_and_images_come_from_the_linked_style_as_in_nodes() {
         (25, vec![v(41)]),
         (26, vec![v(41), v(42)]),
         (27, vec![v(41), v(42)]),
+        (28, vec![v(41)]),
+        (29, vec![]),
+        (31, vec![v(40)]),
     ] {
         for id in [format!("0:{id}"), format!("I0:30;0:{id}")] {
             assert_eq!(variables(&id), expected, "{id}");

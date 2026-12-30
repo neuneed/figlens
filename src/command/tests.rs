@@ -711,7 +711,7 @@ fn an_oversized_linked_style_is_a_tool_error_and_mcp_keeps_serving() {
     zip.finish().unwrap();
 
     let (svg, bundle) = (dir.join("a.svg"), dir.join("a.zip"));
-    let copied = "copied from linked color styles";
+    let copied = "copied from linked styles";
     let calls = [
         ("nodes", serde_json::json!({"node":"0:1"}), copied),
         (

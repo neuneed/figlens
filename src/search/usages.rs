@@ -17,7 +17,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 /// Extraction version: a stored generation built with another one is rebuilt. It also versions
 /// the stored fingerprints (`fingerprint`).
-pub(crate) const RELATIONS: &str = "relations-12";
+pub(crate) const RELATIONS: &str = "relations-13";
 /// Relations extracted, in key order; `LIBRARY` is stored apart and not listed here.
 pub(crate) const KINDS: [&str; 7] = [
     "binds_variable",
@@ -387,15 +387,17 @@ pub(crate) fn extract(
             }
         }
     }
-    // A linked style's paints replace the stored copies, as in `rest::Builder::apply_paint_styles`.
-    for (style, paints) in [
-        ("styleIdForFill", "fillPaints"),
-        ("styleIdForStrokeFill", "strokePaints"),
+    // A linked style's paints and effects replace the stored copies, as in
+    // `rest::Builder::apply_paint_styles` and `apply_effect_style`.
+    for (style, field, own) in [
+        ("styleIdForFill", "fillPaints", "fillPaints"),
+        ("styleIdForStrokeFill", "strokePaints", "fillPaints"),
+        ("styleIdForEffect", "effects", "effects"),
     ] {
         if let Some(r) = fields.get(style)
-            && let Some(v) = style_paints(tree, styles, r, bounds, unread)?
+            && let Some(v) = style_list(tree, styles, r, own, bounds, unread)?
         {
-            fields.insert(paints.into(), v);
+            fields.insert(field.into(), v);
         }
     }
     for table in STYLED {
@@ -404,7 +406,7 @@ pub(crate) fn extract(
             .and_then(|t| t["styleOverrideTable"].as_array_mut());
         for row in rows.into_iter().flatten().filter_map(Json::as_object_mut) {
             if let Some(r) = row.get("styleIdForFill")
-                && let Some(v) = style_paints(tree, styles, r, bounds, unread)?
+                && let Some(v) = style_list(tree, styles, r, "fillPaints", bounds, unread)?
             {
                 row.insert("fillPaints".into(), v);
             }
@@ -752,13 +754,14 @@ fn paints_fill(tree: &Tree, styles: Option<&Styles>, row: &Json) -> Option<bool>
     Some(id.is_some_and(|id| tree.nodes[&id].get("fillPaints").is_some()))
 }
 
-/// The paints of the style `r` names, read and charged like a node's own: empty when nothing in
-/// them links anything, `Some(None)` when this file has none and the stored paints stay. Without
-/// `styles` a library style's paints are unknown: left out and counted unread.
-fn style_paints(
+/// The `field` (`fillPaints` or `effects`) of the style `r` names, read and charged like a node's
+/// own: empty when nothing in it links anything, `Some(None)` when this file has none and the
+/// stored one stays. Without `styles` a library style's is unknown: left out and counted unread.
+fn style_list(
     tree: &Tree,
     styles: Option<&Styles>,
     r: &Json,
+    field: &str,
     bounds: &mut Bounds,
     unread: &mut usize,
 ) -> Option<Option<Json>> {
@@ -767,12 +770,16 @@ fn style_paints(
         return Some(Some(json!([])));
     }
     let Some(id) = crate::rest::style_id(tree, styles.unwrap_or(&Styles::new()), r)
-        .filter(|id| tree.nodes[id].get("fillPaints").is_some())
+        .filter(|id| tree.nodes[id].get(field).is_some())
     else {
         return Some(None);
     };
-    let mut fields = effective(tree, &id, None, bounds, unread, |k| k == "fillPaints")?;
-    Some(Some(fields.remove("fillPaints").unwrap_or(json!([]))))
+    let wanted = match field {
+        "effects" => |k: &str| k == "effects",
+        _ => |k: &str| k == "fillPaints",
+    };
+    let mut fields = effective(tree, &id, None, bounds, unread, wanted)?;
+    Some(Some(fields.remove(field).unwrap_or(json!([]))))
 }
 
 /// Estimated bytes of the fill paints in `tables`' rows, walking at most `left`: a visit for
