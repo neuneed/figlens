@@ -499,13 +499,17 @@ fn main() -> ExitCode {
         .build_global();
     let mut out = String::new();
     let result = run(std::env::args().skip(1).collect(), &mut out);
-    // A reader that stops early (`figlens tree ... | head`) is not an error.
-    match std::io::stdout().write_all(out.as_bytes()) {
-        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
-            eprintln!("figlens: {e}");
-            return ExitCode::FAILURE;
+    // A reader that stops early (`figlens tree ... | head`) is not an error. Commands that write
+    // stdout directly leave `out` empty: do not touch the stdout lock again on exit, where it
+    // could wait behind a progress writer blocked on a full pipe.
+    if !out.is_empty() {
+        match std::io::stdout().write_all(out.as_bytes()) {
+            Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+                eprintln!("figlens: {e}");
+                return ExitCode::FAILURE;
+            }
+            _ => {}
         }
-        _ => {}
     }
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -1011,7 +1015,18 @@ fn dispatch(args: Vec<String>, out: &mut String) -> Result<(), Box<dyn Error>> {
                 .ok()
                 .filter(|_| command != "find")
                 .map(|c| c.node().map(str::to_owned));
-            let result = cli.and_then(|c| c.execute(&tree, &path));
+            // Ctrl-C/SIGTERM during bundle rendering or ZIP writing unwinds through the owned
+            // part cleanup instead of killing the process at the default handler.
+            if command == "bundle" {
+                signals::catch();
+            }
+            let result = cli.and_then(|c| {
+                if command == "bundle" {
+                    c.execute_until(&tree, &path, Some(&signals::INTERRUPTED))
+                } else {
+                    c.execute(&tree, &path)
+                }
+            });
             let result = command::freshness::with_hint(command, result, &path, &|_| true);
             out.push_str(&result?.text()?);
             if let Some(node) = read {
@@ -1150,16 +1165,49 @@ fn batch(
     let decoded = decoded.filter(|_| hash_source);
     std::fs::create_dir_all(&dir)?;
     let frames = node_list(&["--frames".to_owned(), list])?;
+    // Installed after the frame list is read, so a terminal Ctrl-C while reading stdin still uses
+    // the default handler; from here on every worker polls the flag and cleans its own part.
+    signals::catch();
+    let stop = &signals::INTERRUPTED;
     let jobs = jobs
         .filter(|&n| n > 0)
         .unwrap_or_else(rayon::current_num_threads);
-    let stdout = std::sync::Mutex::new(std::io::stdout());
+    let workers = jobs.min(frames.len());
+    let progress = std::sync::Arc::new(BatchProgress::new(workers.max(1)));
+    let queue = std::sync::Arc::clone(&progress);
+    let writer = std::thread::Builder::new()
+        .name("batch-progress".into())
+        .spawn(move || {
+            let stdout = std::io::stdout();
+            let mut output_ok = true;
+            while let Some(line) = queue.next() {
+                if !output_ok {
+                    continue;
+                }
+                let mut out = stdout.lock();
+                if writeln!(out, "{line}").is_err() || out.flush().is_err() {
+                    // Broken pipe or another stdout error must not stop frame dispatch or
+                    // publication; drain queued lines so workers never block on a dead stdout.
+                    output_ok = false;
+                }
+            }
+        })?;
     let write_frame = |id: &String| {
         let path = Path::new(&dir).join(format!("{}.zip", id.replace(':', "-")));
         let one = || -> Result<Vec<String>, String> {
             let key = file_key.as_deref();
-            figlens::bundle::write_with_states(tree, fig, decoded, key, None, id, &path, states)
-                .map_err(|e| e.to_string())
+            figlens::bundle::write_with_states_until(
+                tree,
+                fig,
+                decoded,
+                key,
+                None,
+                id,
+                &path,
+                states,
+                Some(stop),
+            )
+            .map_err(|e| e.to_string())
         };
         // A panic in one frame must not take the others down.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(one))
@@ -1170,19 +1218,19 @@ fn batch(
             }
             Err(e) => serde_json::json!({ "nodeId": id, "error": e }),
         };
-        let mut out = stdout.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = writeln!(out, "{line}");
-        let _ = out.flush();
+        progress.send(line.to_string(), stop);
     };
-    let workers = jobs.min(frames.len());
     let frames = std::sync::Mutex::new(frames.iter());
     // OS workers bound frames without confining inner rendering to a frame-sized rayon pool.
-    std::thread::scope(|scope| -> std::io::Result<()> {
+    let workers_result = std::thread::scope(|scope| -> std::io::Result<()> {
         for _ in 0..workers {
             std::thread::Builder::new()
                 .stack_size(STACK)
                 .spawn_scoped(scope, || {
                     loop {
+                        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
                         let Some(id) = frames.lock().unwrap().next() else {
                             break;
                         };
@@ -1191,8 +1239,181 @@ fn batch(
                 })?;
         }
         Ok(())
-    })?;
+    });
+    // Workers have been joined: every frame's own `.part` is released before return.
+    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+        let deadline = std::time::Instant::now() + PROGRESS_CANCEL_GRACE;
+        let mut remaining = frames.lock().unwrap();
+        for id in remaining.by_ref() {
+            let line = serde_json::json!({
+                "nodeId": id,
+                "error": "bundle batch interrupted",
+            });
+            if !progress.send_final(line.to_string(), deadline) {
+                // The writer stayed stalled past the cancellation grace; drop the rest.
+                break;
+            }
+        }
+    }
+    progress.close();
+    if progress.wait_finished(stop) {
+        let _ = writer.join();
+    } else {
+        // A progress thread blocked on a full stdout owns no frame resources. It is detached
+        // rather than waited for; main no longer touches stdout, so process exit is bounded.
+        drop(writer);
+    }
+    workers_result?;
+    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(figlens::FigError::new(
+            figlens::ErrorKind::Cancelled,
+            "bundle batch interrupted",
+        )
+        .into());
+    }
     Ok(())
+}
+
+/// A bounded queue from batch frame workers to one thread that owns stdout. Sending waits only
+/// while the queue has room or cancellation arrives; waiting for the queue to finish is bounded
+/// after cancellation so a writer blocked on stdout cannot hold up exit. Queue memory is bounded
+/// by the frame worker count, including unstarted-frame reports added after workers have joined;
+/// when stdout stays stalled, final reporting stops at the cancellation deadline.
+struct BatchProgress {
+    state: std::sync::Mutex<BatchProgressState>,
+    changed: std::sync::Condvar,
+    capacity: usize,
+}
+
+struct BatchProgressState {
+    lines: std::collections::VecDeque<String>,
+    closed: bool,
+    finished: bool,
+}
+
+const PROGRESS_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+const PROGRESS_CANCEL_GRACE: std::time::Duration = std::time::Duration::from_millis(200);
+
+impl BatchProgress {
+    fn new(capacity: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(BatchProgressState {
+                lines: std::collections::VecDeque::new(),
+                closed: false,
+                finished: false,
+            }),
+            changed: std::sync::Condvar::new(),
+            capacity,
+        }
+    }
+
+    /// Queues one progress line; a full queue stops waiting when cancellation arrives.
+    fn send(&self, line: String, stop: &std::sync::atomic::AtomicBool) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if state.finished {
+                return;
+            }
+            if state.lines.len() < self.capacity {
+                state.lines.push_back(line);
+                self.changed.notify_all();
+                return;
+            }
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, PROGRESS_POLL)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    /// Adds a final report after all workers have joined, with the same queue bound. Waits for
+    /// room only until `deadline`; returns false when the writer stays stalled, so the caller
+    /// drops the remaining reports instead of growing memory or delaying exit.
+    fn send_final(&self, line: String, deadline: std::time::Instant) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if state.finished {
+                return false;
+            }
+            if state.lines.len() < self.capacity {
+                state.lines.push_back(line);
+                self.changed.notify_all();
+                return true;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            state = self
+                .changed
+                .wait_timeout(
+                    state,
+                    deadline.saturating_duration_since(now).min(PROGRESS_POLL),
+                )
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    /// The progress thread's next line, or None once closed and drained.
+    fn next(&self) -> Option<String> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(line) = state.lines.pop_front() {
+                self.changed.notify_all();
+                return Some(line);
+            }
+            if state.closed {
+                state.finished = true;
+                self.changed.notify_all();
+                return None;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, PROGRESS_POLL)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        self.changed.notify_all();
+    }
+
+    /// Waits until every queued line is written; after cancellation, gives a blocked writer a
+    /// bounded grace period so a readable stdout can drain its final lines.
+    fn wait_finished(&self, stop: &std::sync::atomic::AtomicBool) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cancel_deadline = None;
+        loop {
+            if state.finished {
+                return true;
+            }
+            let now = std::time::Instant::now();
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let deadline = *cancel_deadline.get_or_insert(now + PROGRESS_CANCEL_GRACE);
+                if now >= deadline {
+                    return false;
+                }
+            } else {
+                cancel_deadline = None;
+            }
+            let wait = cancel_deadline
+                .map(|deadline| deadline.saturating_duration_since(now).min(PROGRESS_POLL))
+                .unwrap_or(PROGRESS_POLL);
+            state = self
+                .changed
+                .wait_timeout(state, wait)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
 }
 
 /// The first whitespace-separated field of each non-blank line, as a node id.
@@ -1532,8 +1753,9 @@ fn finish_jobs(
     Ok(report)
 }
 
-/// Ctrl-C and SIGTERM while the CLI runs its own index jobs cancel them: each job's owner kills
-/// its worker, waits for it, and records `cancelled`, so the previous index keeps serving.
+/// Ctrl-C and SIGTERM while the CLI runs index jobs or writes bundles cancel them: index jobs
+/// kill their worker, wait for it and record `cancelled`, while bundles poll between bounded
+/// steps, drop their own `.part` and keep existing outputs.
 mod signals {
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1542,6 +1764,7 @@ mod signals {
     #[cfg(unix)]
     unsafe extern "C" {
         fn signal(signum: i32, handler: usize) -> usize;
+        fn raise(signum: i32) -> i32;
         fn write(fd: i32, buf: *const u8, count: usize) -> isize;
         #[cfg_attr(target_os = "linux", link_name = "__errno_location")]
         #[cfg_attr(not(target_os = "linux"), link_name = "__error")]
@@ -1553,10 +1776,20 @@ mod signals {
     static WAKE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
     #[cfg(unix)]
-    extern "C" fn interrupted(_: i32) {
-        // Only the first signal writes, so repeats never fill the socket. Repeats are swallowed, not
-        // fatal: a wrapper forwards the host's group SIGTERM, which must not cut the release short.
+    extern "C" fn interrupted(signum: i32) {
+        // Only the first signal writes, so repeats never fill the socket. A repeated SIGTERM is
+        // swallowed, not fatal: a wrapper forwards the host's group SIGTERM, which must not cut
+        // the release short. A repeated SIGINT restores the default action and re-raises, so a
+        // second Ctrl-C ends a process blocked in a stdout write.
         if INTERRUPTED.swap(true, Ordering::SeqCst) {
+            if signum == 2 {
+                // SAFETY: signal(2) and raise(2) are async-signal-safe. With SIG_DFL restored,
+                // the raised SIGINT terminates the process even while a syscall is blocked.
+                unsafe {
+                    signal(2, 0);
+                    raise(2);
+                }
+            }
             return;
         }
         let fd = WAKE.load(Ordering::SeqCst);
@@ -1616,10 +1849,15 @@ mod signals {
     #[cfg(unix)]
     pub fn catch() {
         let handler = interrupted as extern "C" fn(i32) as usize;
-        // SAFETY: the handler only swaps an atomic and writes one byte, both async-signal-safe.
+        // SAFETY: signal returns the previous disposition (SIG_IGN is 1). A job whose parent
+        // ignored SIGINT or SIGTERM (`trap '' INT` in a shell) keeps ignoring it; other
+        // dispositions get the handler.
         unsafe {
-            signal(2, handler);
-            signal(15, handler);
+            for signum in [2, 15] {
+                if signal(signum, handler) == 1 {
+                    signal(signum, 1);
+                }
+            }
         }
     }
 
@@ -2227,4 +2465,41 @@ fn update() -> Result<(), Box<dyn Error>> {
         return Err("install script failed".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn final_reports_respect_the_bounded_queue_and_deadline() {
+        let progress = BatchProgress::new(2);
+        let deadline = Instant::now() + Duration::from_millis(40);
+        assert!(progress.send_final("one".to_owned(), deadline));
+        assert!(progress.send_final("two".to_owned(), deadline));
+        let started = Instant::now();
+        assert!(!progress.send_final("three".to_owned(), deadline));
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(10), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+        let state = progress.state.lock().unwrap();
+        assert_eq!(state.lines.len(), 2);
+        assert_eq!(state.lines.front().map(String::as_str), Some("one"));
+        assert_eq!(state.lines.back().map(String::as_str), Some("two"));
+    }
+
+    #[test]
+    fn final_reports_wait_for_a_draining_writer() {
+        let progress = std::sync::Arc::new(BatchProgress::new(1));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert!(progress.send_final("one".to_owned(), deadline));
+        let drainer = {
+            let progress = std::sync::Arc::clone(&progress);
+            std::thread::spawn(move || progress.next())
+        };
+        assert!(progress.send_final("two".to_owned(), deadline));
+        assert_eq!(drainer.join().unwrap().as_deref(), Some("one"));
+        assert_eq!(progress.next().as_deref(), Some("two"));
+    }
 }
