@@ -3145,3 +3145,45 @@ fn variables_and_images_come_from_the_linked_style_as_in_nodes() {
         assert_eq!((bound.count(), unread), (found, missed), "{id}");
     }
 }
+
+#[test]
+fn a_variable_bound_to_a_length_of_an_effect_is_used_by_its_layer() {
+    let fields = ["radiusVar", "spreadVar", "xVar", "yVar"];
+    let shadow = |vars: [u32; 4]| {
+        let mut e = vec![("type", K::Enum("EffectType", "DROP_SHADOW"))];
+        e.extend(fields.into_iter().zip(vars.map(alias)));
+        ("effects", K::Array(vec![obj(e)]))
+    };
+    let variable = |id| node(id, Some(1), "VARIABLE", "Length", vec![]);
+    let own = shadow([44, 41, 42, 43]);
+    let replaced = K::Array(vec![obj(vec![path(&[20]), own])]);
+    let mut nodes = vec![
+        node(0, None, "DOCUMENT", "Document", vec![]),
+        node(1, Some(0), "CANVAS", "Page", vec![]),
+        node(3, Some(1), "SYMBOL", "Card", vec![]),
+        node(
+            20,
+            Some(3),
+            "RECTANGLE",
+            "Layer",
+            vec![shadow([40, 41, 42, 43])],
+        ),
+        instance(30, 1, "Same", 3, vec![]),
+        instance(31, 1, "Own", 3, vec![("symbolOverrides", replaced)]),
+    ];
+    nodes.extend((40..45).map(variable));
+    let message = obj(vec![("nodeChanges", K::Array(nodes))]);
+    let index = build(&Tree::new(&message), "0:0", bounds(WORK));
+    let users = |id: u32| {
+        let out = run(&index, &req(&format!("VariableID:0:{id}"))).unwrap();
+        assert_eq!(out["coverage"]["complete"], true);
+        let mut users = ids(&out);
+        users.sort();
+        users
+    };
+    assert_eq!(users(40), ["0:20", "I0:30;0:20"]);
+    for id in 41..44 {
+        assert_eq!(users(id), ["0:20", "I0:30;0:20", "I0:31;0:20"], "{id}");
+    }
+    assert_eq!(users(44), ["I0:31;0:20"]);
+}

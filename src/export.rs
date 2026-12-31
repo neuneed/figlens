@@ -183,7 +183,7 @@ pub(crate) fn prepared_export(
         .into());
     }
     let n = prepared.node();
-    // What a render-bounds export covers: raster adds a SECTION's margin and frames a page.
+    // What a render-bounds export covers: raster frames a page.
     let drawn = if format == Format::Svg {
         render::render_bounds(n)
     } else {
@@ -253,7 +253,7 @@ pub(crate) fn prepared_export(
 /// Both boxes of REST node `n`, and a warning naming what is drawn past the layout box when
 /// `drawn` (what a render-bounds export covers) differs from it, since such an asset does not fit
 /// the layout slot. Causes follow the renderer's reach: shadows and layer blurs, outside or
-/// centered strokes, children past an unclipped box, and a SECTION's margin.
+/// centered strokes, and children past an unclipped box.
 fn bounds_report(n: &Json, drawn: Option<render::Rect>, layout: bool) -> Map<String, Json> {
     let mut warnings = Vec::new();
     if let (Some(l), Some(d)) = (render::layout_bounds(n), drawn) {
@@ -291,9 +291,6 @@ fn bounds_report(n: &Json, drawn: Option<render::Rect>, layout: bool) -> Map<Str
                     .is_some_and(|c| c.iter().any(outside))
             {
                 causes.push("child geometry");
-            }
-            if n["type"] == "SECTION" && drawn != render::render_bounds(n) {
-                causes.push("section margin");
             }
             let sides = ["top", "right", "bottom", "left"]
                 .iter()
@@ -1228,13 +1225,6 @@ mod tests {
         underline["individualStrokeWeights"] =
             json!({ "top": 0, "right": 0, "bottom": 2, "left": 0 });
         assert!(warning(underline, [0.0, 0.0, 10.0, 12.0]).contains("from stroke;"));
-        let section = node("SECTION", json!({}), json!([]));
-        let margin = warning(section, [-40.0, -40.0, 52.0, 52.0]);
-        assert!(
-            margin.contains("top 40, right 42, bottom 42, left 40 px"),
-            "{margin}"
-        );
-        assert!(margin.contains("from section margin;"), "{margin}");
     }
 
     #[test]

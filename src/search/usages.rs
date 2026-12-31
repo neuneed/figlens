@@ -10,14 +10,14 @@ use serde_json::{Map, Value as Json, json};
 
 use super::{Index, Record, kiwi_name, short_hash};
 use crate::expand::{Bounds, Expanded, json_bytes, kiwi_bytes, parent_of, plugin_type, sum_while};
-use crate::rest::Styles;
+use crate::rest::{EFFECT_VARS, Styles};
 use crate::{ErrorKind, FigError, Tree, guid_key, to_json};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 /// Extraction version: a stored generation built with another one is rebuilt. It also versions
 /// the stored fingerprints (`fingerprint`).
-pub(crate) const RELATIONS: &str = "relations-13";
+pub(crate) const RELATIONS: &str = "relations-14";
 /// Relations extracted, in key order; `LIBRARY` is stored apart and not listed here.
 pub(crate) const KINDS: [&str; 7] = [
     "binds_variable",
@@ -964,8 +964,8 @@ fn active(
     Some(json!(ids.flatten().collect::<BTreeSet<u64>>()))
 }
 
-/// Whether a stored field can yield an edge: a paint list (or a style table) with a bound color,
-/// gradient stop or image; any other field is kept whole. Skips converting the plain
+/// Whether a stored field can yield an edge: a paint or effect list (or a style table) with a bound
+/// color, length, gradient stop or image; any other field is kept whole. Skips converting the plain
 /// paints most layers carry. Each paint and stop takes one of `left` visits; `None` when they
 /// run out first.
 fn linked(v: &kiwi_schema::Value, left: &mut usize) -> Option<bool> {
@@ -980,7 +980,9 @@ fn linked(v: &kiwi_schema::Value, left: &mut usize) -> Option<bool> {
     for p in items {
         *left = left.checked_sub(1)?;
         // A text or vector style row links through its own styles.
-        if p.get("colorVar").is_some_and(alias)
+        if EFFECT_VARS
+            .iter()
+            .any(|(var, ..)| p.get(var).is_some_and(alias))
             || matches!(p.get("type"), Some(Value::Enum(_, "IMAGE")))
             || p.get("styleIdForText").is_some()
             || p.get("styleIdForFill").is_some()
@@ -1011,7 +1013,9 @@ fn linked_json(v: &Json, left: &mut usize) -> Option<bool> {
     };
     for p in items {
         *left = left.checked_sub(1)?;
-        if p["colorVar"]["dataType"] == "ALIAS"
+        if EFFECT_VARS
+            .iter()
+            .any(|(var, ..)| p[*var]["dataType"] == "ALIAS")
             || p["type"] == "IMAGE"
             || p.get("styleIdForText").is_some()
             || p.get("styleIdForFill").is_some()

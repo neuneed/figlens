@@ -26,27 +26,57 @@ pub(crate) struct Vars {
     pub(crate) extends: HashMap<String, Vec<String>>,
 }
 
-impl From<HashMap<String, Vec<Json>>> for Vars {
-    fn from(by_id: HashMap<String, Vec<Json>>) -> Vars {
+impl Vars {
+    /// Many sets can extend one, and each keeps the ids of those it extends, so they count as
+    /// `held`.
+    fn new(
+        by_id: HashMap<String, Vec<Json>>,
+        held: &mut usize,
+        limits: Limits,
+    ) -> Result<Vars, crate::FigError> {
         let mut vars = Vars {
             by_id,
             extends: HashMap::new(),
         };
+        let mut hold = |bytes: usize| {
+            let bytes = size_of::<String>() + bytes;
+            *held += bytes;
+            if *held > limits.held {
+                return Err(variables_too_large(limits.held));
+            }
+            Ok(bytes)
+        };
         // Read once here: a file can name one set from many nodes, and give it many modes.
-        let parents: HashMap<String, String> = vars
-            .iter()
-            .filter_map(|(id, sets)| {
-                let parent = sets.iter().find_map(extended)?;
-                Some((id.clone(), set_id(&vars, parent)?))
-            })
-            .collect();
+        let mut parents = HashMap::<String, String>::new();
+        let mut parent_bytes = 0;
+        for (id, sets) in vars.iter() {
+            let parent = sets.iter().find_map(extended);
+            if let Some(parent) = parent.and_then(|p| set_id(&vars, p)) {
+                parent_bytes += hold(id.len() + parent.len())?;
+                parents.insert(id.clone(), parent);
+            }
+        }
         for id in parents.keys() {
+            hold(id.len())?;
             // Extensions can be extended again; the limit stops a chain that loops.
             let chain = std::iter::successors(parents.get(id), |p| parents.get(*p));
-            let chain = chain.take(16).cloned().collect();
-            vars.extends.insert(id.clone(), chain);
+            let mut ids = Vec::new();
+            for ancestor in chain.take(16) {
+                hold(ancestor.len())?;
+                ids.push(ancestor.clone());
+            }
+            vars.extends.insert(id.clone(), ids);
         }
-        vars
+        // The table of parents ends here.
+        *held -= parent_bytes;
+        Ok(vars)
+    }
+}
+
+#[cfg(test)]
+impl From<HashMap<String, Vec<Json>>> for Vars {
+    fn from(by_id: HashMap<String, Vec<Json>>) -> Vars {
+        Vars::new(by_id, &mut 0, LIMITS).unwrap()
     }
 }
 
@@ -290,25 +320,31 @@ pub(crate) fn style_id(tree: &Tree, styles: &Styles, r: &Json) -> Option<String>
 /// a component's layers once, however many copies are taken, and leaves room for a single layer
 /// whose JSON needs gigabytes.
 #[derive(Clone, Copy)]
-struct Limits {
+pub(crate) struct Limits {
     /// `expand::kiwi_bytes` of the paints and effects copied from linked styles, all layers
     /// together.
-    style_copies: usize,
+    pub(crate) style_copies: usize,
     /// `expand::kiwi_bytes` of the stored fields of one layer.
-    layer: usize,
-    /// `expand::heap_bytes` of the JSON all layers hold at once, expanded ones included.
-    held: usize,
+    pub(crate) layer: usize,
+    /// `expand::heap_bytes` of the JSON all layers hold at once, expanded ones included; or of
+    /// the variables a file stores and those its `variables` output lists.
+    pub(crate) held: usize,
     /// `expand::Bounds` of the instance expansion.
-    expand_work: usize,
-    expand_bytes: usize,
+    pub(crate) expand_work: usize,
+    pub(crate) expand_bytes: usize,
+    /// Mode values read to list variables. Each is stored once, but ids of several library
+    /// versions can name one variable.
+    pub(crate) mode_values: usize,
 }
 
-const LIMITS: Limits = Limits {
+pub(crate) const LIMITS: Limits = Limits {
     style_copies: 128 * 1024 * 1024,
     layer: 128 * 1024 * 1024,
     held: 2 * 1024 * 1024 * 1024,
     expand_work: 128_000_000,
     expand_bytes: 4 * 1024 * 1024 * 1024,
+    // A stored value is over ten decoded items, so only repeated or empty ones come near this.
+    mode_values: 10_000_000,
 };
 
 /// Like `parse::exceeded`, for limits a smaller scope stays under.
@@ -319,6 +355,11 @@ fn too_large(kind: &str, limit: usize) -> crate::FigError {
             "parse budget exceeded: {kind} (limit {limit}); select a smaller node, or report this limit for review"
         ),
     )
+}
+
+/// Every node of the file needs them, so a smaller one would not help.
+fn variables_too_large(limit: usize) -> crate::FigError {
+    crate::parse::exceeded("estimated memory of the file's variables", limit)
 }
 
 fn held_too_large(limit: usize) -> crate::FigError {
@@ -521,10 +562,7 @@ fn build_within(
     };
     // Explicit variable modes are inherited from ancestors above `root` too.
     let modes = parent_id(tree, root).map_or_else(Modes::new, |p| b.context(&p));
-    let mut document = b.node(root, None, &modes, true, None);
-    if render && document["type"] == "SECTION" {
-        document["_r"]["sectionFills"] = b.section_fills(root).into();
-    }
+    let document = b.node(root, None, &modes, true, None);
     if let Some(e) = b.over.take() {
         return Err(e);
     }
@@ -620,25 +658,13 @@ fn parent_id(tree: &Tree, id: &str) -> Option<String> {
     crate::guid_key(p).filter(|p| tree.nodes.contains_key(p))
 }
 
-/// The file's variables and their sets, for readers that build no document.
-pub(crate) fn variables(tree: &Tree) -> Vars {
-    let unlimited = Limits {
-        layer: usize::MAX,
-        held: usize::MAX,
-        ..LIMITS
-    };
-    variables_within(tree, &mut 0, unlimited).expect("nothing is over an absent limit")
-}
-
 /// Figma keeps variables and their sets, local or imported from libraries, at the top of a canvas.
-/// A build keeps them all, so they count as `held`.
-fn variables_within(
+/// Their reader keeps them all, so they count as `held`.
+pub(crate) fn variables_within(
     tree: &Tree,
     held: &mut usize,
     limits: Limits,
 ) -> Result<Vars, crate::FigError> {
-    // Every node of the file needs them, so a smaller one would not help.
-    let over = |limit| crate::parse::exceeded("estimated memory of the file's variables", limit);
     let mut out = HashMap::<String, Vec<Json>>::new();
     for canvas in tree.children.get("0:0").into_iter().flatten() {
         for id in tree.children.get(canvas).into_iter().flatten() {
@@ -646,12 +672,12 @@ fn variables_within(
             if !kind.is_some_and(|t| t.starts_with("VARIABLE")) {
                 continue;
             }
-            check(&[tree.nodes[id]], *held, limits, over)?;
+            check(&[tree.nodes[id]], *held, limits, variables_too_large)?;
             let node = to_json(tree.nodes[id]);
             let copies = 1 + usize::from(node["key"].is_string());
             *held += copies * (size_of::<Json>() + heap_bytes(&node));
             if *held > limits.held {
-                return Err(over(limits.held));
+                return Err(variables_too_large(limits.held));
             }
             if let Some(key) = node["key"].as_str() {
                 out.entry(key.to_owned()).or_default().push(node.clone());
@@ -659,11 +685,11 @@ fn variables_within(
             out.entry(id.clone()).or_default().push(node);
         }
     }
-    Ok(out.into())
+    Vars::new(out, held, limits)
 }
 
 /// A local guid or library key reference, as a `Vars` key.
-fn ref_id(r: &Json) -> Option<String> {
+pub(crate) fn ref_id(r: &Json) -> Option<String> {
     r["assetRef"]["key"]
         .as_str()
         .map(str::to_owned)
@@ -804,13 +830,13 @@ fn bind_paints(vars: &Vars, paints: Option<&mut Json>, modes: &Modes) -> bool {
     unread
 }
 
-/// An effect's variable bindings, each with the place of the value it sets.
-const EFFECT_VARS: [(&str, &[&str]); 5] = [
-    ("colorVar", &["color"]),
-    ("radiusVar", &["radius"]),
-    ("spreadVar", &["spread"]),
-    ("xVar", &["offset", "x"]),
-    ("yVar", &["offset", "y"]),
+/// An effect's variable bindings, each with its REST name and the place of the value it sets.
+pub(crate) const EFFECT_VARS: [(&str, &str, &[&str]); 5] = [
+    ("colorVar", "color", &["color"]),
+    ("radiusVar", "radius", &["radius"]),
+    ("spreadVar", "spread", &["spread"]),
+    ("xVar", "offsetX", &["offset", "x"]),
+    ("yVar", "offsetY", &["offset", "y"]),
 ];
 
 struct Builder<'t, 'a> {
@@ -938,26 +964,6 @@ impl Builder<'_, '_> {
 
     fn release(&self, bytes: usize) {
         self.held.set(self.held.get().saturating_sub(bytes));
-    }
-
-    /// The fills of the sections that hold the stored section `id`, nearest first: `render`
-    /// draws them behind it.
-    fn section_fills(&self, id: &str) -> Vec<Json> {
-        let mut fills = Vec::new();
-        let mut at = parent_id(self.tree, id);
-        while let Some(id) = at.filter(|p| plugin_type(self.tree.nodes[p]) == "SECTION") {
-            let Some(mut k) = self.stored(&id) else {
-                break;
-            };
-            self.apply_paint_styles(&mut k, &self.context(&id));
-            let paints = k.remove("fillPaints").unwrap_or_default();
-            if !self.hold(heap_bytes(&paints)) {
-                break;
-            }
-            fills.push(paints);
-            at = parent_id(self.tree, &id);
-        }
-        fills
     }
 
     /// REST `styles`: style kind → the id of the style node (a library style's local copy).
@@ -1119,7 +1125,7 @@ impl Builder<'_, '_> {
             if e.get("offset").is_some_and(|o| !o.is_object()) {
                 e["offset"] = Json::Null;
             }
-            for (var, path) in EFFECT_VARS {
+            for (var, _, path) in EFFECT_VARS {
                 let fits = |v: &Json| match var {
                     "colorVar" => v.is_object(),
                     _ => v.is_number(),
@@ -2204,16 +2210,27 @@ pub(crate) fn alias(binding: &Json) -> Option<Json> {
     Some(json!({ "type": "VARIABLE_ALIAS", "id": id }))
 }
 
-/// Aliases bound anywhere in a paint list (solid colors and gradient stops), each once.
+/// The aliases bound on an effect (or a paint's color), each with its REST name. A blur has only a
+/// radius to bind: one that was a shadow can keep the bindings of its other values.
+fn effect_vars(e: &Json) -> impl Iterator<Item = (&'static str, Json)> + '_ {
+    let blur = e["type"].as_str().is_some_and(|t| t.ends_with("_BLUR"));
+    EFFECT_VARS
+        .iter()
+        .filter(move |(_, name, _)| !blur || *name == "radius")
+        .filter_map(|(var, name, _)| Some((*name, alias(&e[*var])?)))
+}
+
+/// Aliases bound anywhere in a paint or effect list (colors, gradient stops, an effect's lengths),
+/// each once.
 fn paint_aliases(list: Option<&Json>) -> Vec<Json> {
     let mut out: Vec<Json> = Vec::new();
     // A set keeps thousands of distinct aliases linear; `out` keeps first-seen order.
     let mut seen = std::collections::HashSet::new();
     for p in list.and_then(Json::as_array).into_iter().flatten() {
         let stops = p["stopsVar"].as_array().into_iter().flatten();
-        for a in std::iter::once(&p["colorVar"])
-            .chain(stops.map(|s| &s["colorVar"]))
-            .filter_map(alias)
+        for a in effect_vars(p)
+            .map(|(_, a)| a)
+            .chain(stops.filter_map(|s| alias(&s["colorVar"])))
         {
             if seen.insert(a.to_string()) {
                 out.push(a);
@@ -2329,7 +2346,21 @@ fn effect(e: &Json) -> Json {
     };
     let mut out =
         json!({ "type": kind, "visible": e["visible"] != json!(false), "radius": e["radius"] });
+    let bound: Obj = effect_vars(e).map(|(n, a)| (n.to_owned(), a)).collect();
+    if !bound.is_empty() {
+        out["boundVariables"] = Json::Object(bound);
+    }
     if kind.ends_with("_BLUR") {
+        if e["blurOpType"].is_string() {
+            out["blurType"] = e["blurOpType"].clone();
+        }
+        if e["blurOpType"] == "PROGRESSIVE" {
+            for f in ["startRadius", "startOffset", "endOffset"] {
+                if !e[f].is_null() {
+                    out[f] = e[f].clone();
+                }
+            }
+        }
         return out;
     }
     for f in ["color", "blendMode", "offset"] {
@@ -2340,9 +2371,6 @@ fn effect(e: &Json) -> Json {
     }
     if kind == "DROP_SHADOW" {
         out["showShadowBehindNode"] = json!(e["showShadowBehindNode"] == json!(true));
-    }
-    if let Some(a) = alias(&e["colorVar"]) {
-        out["boundVariables"] = json!({ "color": a });
     }
     out
 }
@@ -3362,7 +3390,7 @@ mod tests {
         let main = object(vec![("symbolID", id(6))]);
         let fill = || vec![linked("styleIdForFill")];
         let changes = [
-            // Only sections are drawn behind a section.
+            // What surrounds the built section is not copied, rendered or not.
             ("1:8", node("FRAME", 0, fill())),
             (
                 "1:1",
@@ -3426,14 +3454,14 @@ mod tests {
                 .map(|e| (e.kind(), e.to_string()))
         };
         // The copies each scope takes: of the text's rows and the vector's regions only those in
-        // use, with the regions and the sections around an exported one for the renderer alone.
+        // use, with the regions for the renderer alone.
         for (root, render, copies) in [
             ("1:3", false, 3),
             ("1:4", false, 0),
             ("1:4", true, 1),
             ("1:5", false, 1),
             ("1:2", false, 5),
-            ("1:2", true, 7),
+            ("1:2", true, 6),
         ] {
             let limits = |style_copies| Limits {
                 style_copies,
@@ -3459,7 +3487,7 @@ mod tests {
             assert_eq!(error("1:10", false, limits).is_none(), fits);
         }
         // One layer's stored fields: its own, those an instance reads from its main component,
-        // and those of the section an exported one is in.
+        // and those of the layer a built one is in.
         for (root, render, layer) in [
             ("1:3", false, "1:3"),
             ("1:5", false, "1:7"),
@@ -3751,15 +3779,6 @@ mod tests {
                 ("1:2".into(), change("FRAME", vec![("unread", long())])),
                 ("1:3".into(), change("FRAME", vec![under(2)])),
                 (
-                    "1:4".into(),
-                    change("SECTION", vec![("fillPaints", paints())]),
-                ),
-                (
-                    "1:5".into(),
-                    change("SECTION", vec![under(4), ("fillPaints", paints())]),
-                ),
-                ("1:6".into(), change("SECTION", vec![under(5)])),
-                (
                     "1:20".into(),
                     change("INSTANCE", vec![("symbolData", data.clone())]),
                 ),
@@ -3816,9 +3835,6 @@ mod tests {
         with_tree(&changes(vec![]), &children(&[]), |tree| {
             // The selected layer's parent stays until the layer is finished.
             assert!(held_by(tree, "1:7", false) > 3 * SIZE);
-            // The fills of the sections around an exported one stay in its document.
-            let around = held_by(tree, "1:6", true);
-            assert!((2 * SIZE..3 * SIZE).contains(&around), "{around}");
             // Each nested instance keeps its own copy of the outer overrides, and one more is
             // refused when the most it could take does not fit.
             let limits = |held| Limits { held, ..LIMITS };
@@ -3925,9 +3941,6 @@ mod tests {
                 change("TEXT", vec![("styleIdForText", link(9))]),
             ),
             ("1:15".into(), change("SYMBOL", vec![under(13)])),
-            ("1:16".into(), change("SECTION", vec![under(17)])),
-            ("1:17".into(), change("SECTION", vec![under(18)])),
-            ("1:18".into(), change("SECTION", vec![long()])),
             ("1:19".into(), instance(20)),
             ("1:20".into(), change("SYMBOL", vec![under(21)])),
             (
@@ -3950,21 +3963,20 @@ mod tests {
         ];
         let refused = |changes: &Changes, children: &[(&str, Vec<String>)], root: &str| {
             with_tree(changes, children, |tree| {
-                let render = root == "1:16";
-                assert!(build(tree, root, render, None).is_ok(), "{root}");
+                assert!(build(tree, root, false, None).is_ok(), "{root}");
                 let limits = Limits {
                     layer: SIZE,
                     ..LIMITS
                 };
-                let e = build_within(tree, root, render, None, limits).unwrap_err();
+                let e = build_within(tree, root, false, None, limits).unwrap_err();
                 assert!(e.to_string().contains("one layer (limit 10000)"), "{e}");
             });
         };
         // The parent, the main component, an outer ancestor's modes, a range's text style, a
-        // style's name, a component set, a text's style, a component's set, an outer section,
-        // a set's parent and a component together with its set.
+        // style's name, a component set, a text's style, a component's set, a set's
+        // parent and a component together with its set.
         for root in [
-            "1:1", "1:3", "1:5", "1:8", "1:10", "1:11", "1:14", "1:15", "1:16", "1:19", "1:26",
+            "1:1", "1:3", "1:5", "1:8", "1:10", "1:11", "1:14", "1:15", "1:19", "1:26",
         ] {
             refused(&changes, &[], root);
         }
@@ -4687,7 +4699,7 @@ mod tests {
             let tree = Tree::new(&message);
             let doc = self::nodes(&tree, "1:70");
             let named =
-                crate::variables::variables(&tree, Some(&doc["document"]))["_figlens"]["extendedCollections"]
+                crate::variables::variables(&tree, Some(&doc["document"])).unwrap()["_figlens"]["extendedCollections"]
                     [0]["name"]
                     .clone();
             let items = doc["_figlens"]["handoffDiagnostics"]["items"].clone();
@@ -4789,7 +4801,7 @@ mod tests {
         let tree = Tree::new(&message);
         let id = |l: u64| format!("VariableCollectionId:1:{l}");
         assert_eq!(
-            crate::variables::variables(&tree, None)["_figlens"]["extendedCollections"],
+            crate::variables::variables(&tree, None).unwrap()["_figlens"]["extendedCollections"],
             json!([
                 { "id": id(30), "name": "Brand", "parentCollectionId": id(10) },
                 { "id": id(50), "name": "Sub", "parentCollectionId": id(30) },
@@ -4836,6 +4848,56 @@ mod tests {
             ),
             (&json!("LAYER_BLUR"), None, None)
         );
+    }
+
+    #[test]
+    fn each_bound_value_of_an_effect_is_listed_on_it_and_on_the_node() {
+        let var = |l: u32| json!({ "dataType": "ALIAS", "value": { "alias": { "guid": { "sessionID": 1, "localID": l } } } });
+        let a = |l: u32| json!({ "type": "VARIABLE_ALIAS", "id": format!("VariableID:1:{l}") });
+        let shadow = json!({ "type": "DROP_SHADOW", "colorVar": var(1), "radiusVar": var(2),
+            "spreadVar": var(3), "xVar": var(4), "yVar": var(5) });
+        // An unbound value has no alias. A second effect repeats a variable. A blur that was a
+        // shadow can keep the bindings of its color and offset, which a blur does not have.
+        let blur = json!({ "type": "FOREGROUND_BLUR", "blurOpType": "NORMAL", "radiusVar": var(2),
+            "colorVar": var(6), "xVar": var(7),
+            "spreadVar": { "dataType": "FLOAT", "value": { "floatValue": 1.0 } } });
+        assert_eq!(
+            effect(&shadow)["boundVariables"],
+            json!({ "color": a(1), "radius": a(2), "spread": a(3), "offsetX": a(4), "offsetY": a(5) })
+        );
+        let out = effect(&blur);
+        assert_eq!(out["boundVariables"], json!({ "radius": a(2) }));
+        assert_eq!(out["blurType"], "NORMAL");
+        assert!(
+            effect(&json!({ "type": "BACKGROUND_BLUR" }))
+                .get("blurType")
+                .is_none()
+        );
+        let k = obj(json!({ "effects": [shadow, blur] }));
+        assert_eq!(
+            bound_variables(&k)["effects"],
+            json!([a(1), a(2), a(3), a(4), a(5)])
+        );
+    }
+
+    #[test]
+    fn a_progressive_blur_has_its_start_and_end() {
+        let blur = |op: &str| {
+            effect(
+                &json!({ "type": "BACKGROUND_BLUR", "blurOpType": op, "radius": 24.0,
+                "startRadius": 0.0, "startOffset": { "x": 0.5, "y": 0.25 },
+                "endOffset": { "x": 0.5, "y": 1.0 } }),
+            )
+        };
+        assert_eq!(
+            blur("PROGRESSIVE"),
+            json!({ "type": "BACKGROUND_BLUR", "visible": true, "radius": 24.0,
+                "blurType": "PROGRESSIVE", "startRadius": 0.0,
+                "startOffset": { "x": 0.5, "y": 0.25 }, "endOffset": { "x": 0.5, "y": 1.0 } })
+        );
+        assert!(blur("NORMAL").get("startRadius").is_none());
+        let bare = effect(&json!({ "type": "BACKGROUND_BLUR", "blurOpType": "PROGRESSIVE" }));
+        assert!(bare.get("startOffset").is_none());
     }
 
     #[test]

@@ -66,7 +66,7 @@ test('prototype omitted action lists stay unknown, including older truncated env
   }
 });
 
-test('export-area origin includes section margins, negative coordinates and shadows', () => {
+test('export-area origin includes negative coordinates and shadows', () => {
   const n = {id:'I1:2;3:4',absoluteBoundingBox:{x:-60,y:20,width:10,height:20},absoluteRenderBounds:{x:-65,y:15,width:20,height:30}};
   assert.deepEqual(localBox(n,[-100,-25,0,100]),{x:35,y:40,width:20,height:30});
   assert.deepEqual(hits([n],[-100,-25,0,100],36,41).map(n=>n.id),['I1:2;3:4']);

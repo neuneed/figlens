@@ -99,7 +99,7 @@ impl Prepared {
         &self.document["document"]
     }
 
-    /// A raster export includes page/section backdrops and uses export bounds, not asset bounds.
+    /// A raster export includes a page's background and uses export bounds, not asset bounds.
     pub fn export_svg(&self, tree: &Tree, scale: f64) -> Option<String> {
         Some(self.export_svg_in(tree, export_area(self.node())?, scale, false))
     }
@@ -1189,10 +1189,10 @@ fn halve(p: &resvg::tiny_skia::Pixmap) -> resvg::tiny_skia::Pixmap {
     out
 }
 
-/// The area a node exports as, like Figma's `exportAsync`: its render bounds (else its box);
-/// a page is the union of its children. Sections get 40 px of empty margin.
+/// The area a node exports as, like Figma's Export button and REST: its render bounds (else its
+/// box); a page is the union of its children.
 pub fn export_area(n: &Json) -> Option<Rect> {
-    let area = if n["type"] == "CANVAS" {
+    if n["type"] == "CANVAS" {
         n["children"]
             .as_array()
             .into_iter()
@@ -1200,9 +1200,7 @@ pub fn export_area(n: &Json) -> Option<Rect> {
             .fold(None, |a, c| union(a, render_bounds(c)))
     } else {
         render_bounds(n).or_else(|| box_bounds(n))
-    }?;
-    let pad = if n["type"] == "SECTION" { 40.0 } else { 0.0 };
-    Some([area[0] - pad, area[1] - pad, area[2] + pad, area[3] + pad])
+    }
 }
 
 /// Markup of one or more layers. A mask or a clip isolates its group, so a blended layer in it
@@ -1365,54 +1363,31 @@ impl<'t, 'a> Svg<'t, 'a> {
         self
     }
 
-    /// What Figma draws under an exported page or section across the whole area: the page's
-    /// background, or the fills of the sections a section is nested in (margin included).
+    /// What Figma draws under an exported page across the whole area: the page's background.
     pub fn backdrop(mut self, n: &Json, area: Rect) -> Self {
-        let mut layers = Vec::new();
-        if n["type"] == "CANVAS" {
-            let page = self
-                .tree
-                .nodes
-                .get(n["id"].as_str().unwrap_or(""))
-                .map(|k| crate::to_json(k))
-                .unwrap_or_default();
-            if page["backgroundEnabled"] == true {
-                let mut color = page["backgroundColor"].clone();
-                color["a"] = serde_json::json!(
-                    color["a"].as_f64().unwrap_or(1.0)
-                        * page["backgroundOpacity"].as_f64().unwrap_or(1.0)
-                );
-                layers.push(serde_json::json!([{ "type": "SOLID", "color": color }]));
-            }
-        } else if n["type"] != "SECTION" {
+        if n["type"] != "CANVAS" {
             return self;
         }
-        layers.extend(
-            n["_r"]["sectionFills"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .cloned(),
-        );
-        for p in layers
-            .iter()
-            .rev()
-            .flat_map(|l| l.as_array().into_iter().flatten())
-        {
-            if p["type"] == "SOLID" && p["visible"] != false {
-                let a =
-                    p["color"]["a"].as_f64().unwrap_or(1.0) * p["opacity"].as_f64().unwrap_or(1.0);
-                let _ = write!(
-                    self.backdrop,
-                    "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"{}\"{}/>",
-                    num(area[0]),
-                    num(area[1]),
-                    num(area[2] - area[0]),
-                    num(area[3] - area[1]),
-                    hex(&p["color"]),
-                    alpha_attr("fill-opacity", a)
-                );
-            }
+        let page = self
+            .tree
+            .nodes
+            .get(n["id"].as_str().unwrap_or(""))
+            .map(|k| crate::to_json(k))
+            .unwrap_or_default();
+        if page["backgroundEnabled"] == true {
+            let color = &page["backgroundColor"];
+            let a = color["a"].as_f64().unwrap_or(1.0)
+                * page["backgroundOpacity"].as_f64().unwrap_or(1.0);
+            let _ = write!(
+                self.backdrop,
+                "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"{}\"{}/>",
+                num(area[0]),
+                num(area[1]),
+                num(area[2] - area[0]),
+                num(area[3] - area[1]),
+                hex(color),
+                alpha_attr("fill-opacity", a)
+            );
         }
         self
     }
