@@ -547,7 +547,7 @@ impl Command {
     }
 
     /// `execute` with an optional caller-owned cancellation flag (CLI signal handling supplies
-    /// `figlens::signals::INTERRUPTED`; other callers pass `None`).
+    /// `signals::INTERRUPTED` of `main.rs`; other callers pass `None`).
     pub fn execute_until(
         self,
         tree: &Tree,

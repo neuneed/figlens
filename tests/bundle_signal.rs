@@ -772,6 +772,78 @@ fn a_single_signal_ends_a_single_bundle_blocked_on_stdout() {
     }
 }
 
+#[cfg(all(target_os = "linux", debug_assertions))]
+#[test]
+fn a_second_sigint_ends_a_bundle_that_is_still_rendering() {
+    let dir = TempDir::new("bundle-signal-second");
+    let fig = dir.0.join("slow.fig");
+    write_slow_fixture(&fig);
+    let hold = dir.0.join("hold");
+    std::fs::write(&hold, b"").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_figlens"))
+        .arg("bundle")
+        .arg(&fig)
+        .arg("0:1")
+        .arg(dir.0.join("bundle.zip"))
+        .env(
+            "FIGLENS_TEST_HOLD",
+            format!("bundle-composite:{}", hold.display()),
+        )
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !dir.0.join("hold.reached").exists() {
+        assert!(Instant::now() < deadline, "timed out waiting for the hold");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let send = || unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    assert_eq!(send(), 0);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(send(), 0);
+    // The hold file still exists, so only the second signal can end the run.
+    let status = wait_bounded(&mut child, Duration::from_secs(5));
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(status.and_then(|s| s.signal()), Some(libc::SIGINT));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn inherited_ignored_signals_stay_ignored_while_a_written_bundle_waits_on_stdout() {
+    let dir = TempDir::new("bundle-signal-ignored-stall");
+    let out = dir.0.join("bundle.zip");
+    let (mut read, write) = full_pipe();
+    let mut child = Command::new("sh")
+        .args(["-c", "trap '' INT TERM; exec \"$@\"", "sh"])
+        .arg(env!("CARGO_BIN_EXE_figlens"))
+        .args(["bundle", FIG, "0:1", out.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(write))
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !out.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for publication"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+    }
+    let mut printed = Vec::new();
+    read.read_to_end(&mut printed).unwrap();
+    let status = child.wait().unwrap();
+    assert!(status.success(), "{status:?}");
+    let line = String::from_utf8_lossy(&printed);
+    assert!(line.contains(r#""nodeId":"0:1""#), "no result line");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn interrupted_batch_with_full_stdout_and_stderr_exits_bounded() {

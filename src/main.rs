@@ -1947,11 +1947,15 @@ mod signals {
         #[cfg(unix)]
         {
             let caught = CAUGHT_SIGNAL.swap(0, Ordering::SeqCst);
-            // SAFETY: restore SIG_DFL for the signals catch_bundle changed, then raise the caught
-            // signal outside its handler; both calls are async-signal-safe.
+            // SAFETY: restore SIG_DFL for the signals catch_bundle changed, not for one the parent
+            // ignored (SIG_IGN is 1), then raise the caught signal outside its handler; both calls
+            // are async-signal-safe.
             unsafe {
-                signal(2, 0);
-                signal(15, 0);
+                for signum in [2, 15] {
+                    if signal(signum, 0) == 1 {
+                        signal(signum, 1);
+                    }
+                }
                 if caught != 0 {
                     raise(caught);
                 }
