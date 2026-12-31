@@ -798,12 +798,17 @@ fn a_second_sigint_ends_a_bundle_that_is_still_rendering() {
         assert!(Instant::now() < deadline, "timed out waiting for the hold");
         std::thread::sleep(Duration::from_millis(5));
     }
-    let send = || unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
-    assert_eq!(send(), 0);
-    std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(send(), 0);
-    // The hold file still exists, so only the second signal can end the run.
-    let status = wait_bounded(&mut child, Duration::from_secs(5));
+    // The hold file still exists, so only a repeated signal can end the run. Signals sent before
+    // the first was handled count as one, so send until it ends.
+    let mut status = None;
+    for sent in 1..=100 {
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+        status = wait_bounded(&mut child, Duration::from_millis(50));
+        if status.is_some() {
+            assert!(sent > 1, "the first SIGINT ended the bundle");
+            break;
+        }
+    }
     let _ = child.kill();
     let _ = child.wait();
     assert_eq!(status.and_then(|s| s.signal()), Some(libc::SIGINT));

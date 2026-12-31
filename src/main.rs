@@ -1805,6 +1805,9 @@ mod signals {
     pub static INTERRUPTED: AtomicBool = AtomicBool::new(false);
     static CAUGHT_SIGNAL: AtomicI32 = AtomicI32::new(0);
     static BUNDLE: AtomicBool = AtomicBool::new(false);
+    /// SIGINT and SIGTERM, for a bundle: whether `catch_bundle` handles it.
+    #[cfg(unix)]
+    static HANDLED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 
     #[cfg(unix)]
     unsafe extern "C" {
@@ -1929,9 +1932,11 @@ mod signals {
         // ignored SIGINT or SIGTERM (`trap '' INT` in a shell) keeps ignoring it; other
         // dispositions get the bundle handler.
         unsafe {
-            for signum in [2, 15] {
+            for (signum, handled) in [2, 15].into_iter().zip(&HANDLED) {
                 if signal(signum, handler) == 1 {
                     signal(signum, 1);
+                } else {
+                    handled.store(true, Ordering::SeqCst);
                 }
             }
         }
@@ -1947,13 +1952,13 @@ mod signals {
         #[cfg(unix)]
         {
             let caught = CAUGHT_SIGNAL.swap(0, Ordering::SeqCst);
-            // SAFETY: restore SIG_DFL for the signals catch_bundle changed, not for one the parent
-            // ignored (SIG_IGN is 1), then raise the caught signal outside its handler; both calls
-            // are async-signal-safe.
+            // SAFETY: restore SIG_DFL for the signals catch_bundle handles, not for one it left
+            // ignored, then raise the caught signal outside its handler; both calls are
+            // async-signal-safe.
             unsafe {
-                for signum in [2, 15] {
-                    if signal(signum, 0) == 1 {
-                        signal(signum, 1);
+                for (signum, handled) in [2, 15].into_iter().zip(&HANDLED) {
+                    if handled.load(Ordering::SeqCst) {
+                        signal(signum, 0);
                     }
                 }
                 if caught != 0 {
