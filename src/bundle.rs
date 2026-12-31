@@ -180,6 +180,26 @@ fn check_cancel(cancel: Option<&AtomicBool>) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Test builds only: `FIGLENS_TEST_HOLD=<stage>:<file>` keeps the bundle in `stage` while
+/// `file` exists and creates `<file>.reached` when it gets there, so process tests can cancel
+/// during asset rendering instead of ZIP writing.
+fn hold(stage: &str) {
+    #[cfg(debug_assertions)]
+    if let Some((at, file)) = std::env::var("FIGLENS_TEST_HOLD")
+        .ok()
+        .as_deref()
+        .and_then(|v| v.split_once(':'))
+        && at == stage
+    {
+        let _ = std::fs::write(format!("{file}.reached"), "");
+        let start = std::time::Instant::now();
+        while Path::new(file).exists() && start.elapsed() < std::time::Duration::from_secs(60) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    let _ = stage;
+}
+
 /// Writes the design bundle for frame `root` of the `.fig` at `fig` as a zip at `out`, named
 /// `name` (default: the node's name); returns its warnings. `decoded` asks for the manifest's
 /// `source.sha256`: the file's stamp read before `tree` was decoded from it. Without it the field
@@ -325,6 +345,8 @@ pub fn write_with_states_until(
             plan.composites
                 .par_iter()
                 .map(|id| {
+                    hold("bundle-composite");
+                    check_cancel(cancel).map_err(|error| error.to_string())?;
                     let n = find(rendered, id).ok_or("composite vanished")?;
                     Ok::<_, String>(
                         render::render_bounds(n)

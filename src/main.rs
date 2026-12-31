@@ -500,19 +500,22 @@ fn main() -> ExitCode {
     let _ = rayon::ThreadPoolBuilder::new()
         .stack_size(STACK)
         .build_global();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let bundle = args.first().map(String::as_str) == Some("bundle");
     let mut out = String::new();
-    let result = run(std::env::args().skip(1).collect(), &mut out);
-    // A reader that stops early (`figlens tree ... | head`) is not an error. Commands that write
-    // stdout directly leave `out` empty: do not touch the stdout lock again on exit, where it
-    // could wait behind a progress writer blocked on a full pipe.
-    if !out.is_empty() {
-        match std::io::stdout().write_all(out.as_bytes()) {
-            Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
-                eprintln!("figlens: {e}");
-                return ExitCode::FAILURE;
-            }
-            _ => {}
+    let result = run(args, &mut out);
+    if bundle {
+        // After bundle cleanup, restore default actions and re-raise a caught signal before any
+        // stdout/stderr write: a shell loop stops, and blocked pipes cannot hold up exit.
+        signals::finish_bundle();
+    }
+    // A reader that stops early (`figlens tree ... | head`) is not an error.
+    match std::io::stdout().write_all(out.as_bytes()) {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+            eprintln!("figlens: {e}");
+            return ExitCode::FAILURE;
         }
+        _ => {}
     }
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -1021,7 +1024,7 @@ fn dispatch(args: Vec<String>, out: &mut String) -> Result<(), Box<dyn Error>> {
             // Ctrl-C/SIGTERM during bundle rendering or ZIP writing unwinds through the owned
             // part cleanup instead of killing the process at the default handler.
             if command == "bundle" {
-                signals::catch();
+                signals::catch_bundle();
             }
             let result = cli.and_then(|c| {
                 if command == "bundle" {
@@ -1170,7 +1173,7 @@ fn batch(
     let frames = node_list(&["--frames".to_owned(), list])?;
     // Installed after the frame list is read, so a terminal Ctrl-C while reading stdin still uses
     // the default handler; from here on every worker polls the flag and cleans its own part.
-    signals::catch();
+    signals::catch_bundle();
     let stop = &signals::INTERRUPTED;
     let jobs = jobs
         .filter(|&n| n > 0)
@@ -1178,6 +1181,9 @@ fn batch(
     let workers = jobs.min(frames.len());
     let progress = std::sync::Arc::new(BatchProgress::new(workers.max(1)));
     let queue = std::sync::Arc::clone(&progress);
+    let output_error: std::sync::Arc<std::sync::Mutex<Option<std::io::Error>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let writer_errors = std::sync::Arc::clone(&output_error);
     let writer = std::thread::Builder::new()
         .name("batch-progress".into())
         .spawn(move || {
@@ -1188,10 +1194,14 @@ fn batch(
                     continue;
                 }
                 let mut out = stdout.lock();
-                if writeln!(out, "{line}").is_err() || out.flush().is_err() {
-                    // Broken pipe or another stdout error must not stop frame dispatch or
-                    // publication; drain queued lines so workers never block on a dead stdout.
+                if let Err(error) = writeln!(out, "{line}").and_then(|()| out.flush()) {
+                    // A dead stdout must not stop frame dispatch or publication; remember the
+                    // failure (broken pipes are allowed) and drain queued lines.
                     output_ok = false;
+                    let mut slot = writer_errors.lock().unwrap_or_else(|e| e.into_inner());
+                    if slot.is_none() {
+                        *slot = Some(error);
+                    }
                 }
             }
         })?;
@@ -1259,11 +1269,12 @@ fn batch(
         }
     }
     progress.close();
-    if progress.wait_finished(stop) {
+    let writer_finished = progress.wait_finished(stop);
+    if writer_finished {
         let _ = writer.join();
     } else {
         // A progress thread blocked on a full stdout owns no frame resources. It is detached
-        // rather than waited for; main no longer touches stdout, so process exit is bounded.
+        // rather than waited for; main exits by the caught signal or no longer touches stdout.
         drop(writer);
     }
     workers_result?;
@@ -1273,6 +1284,19 @@ fn batch(
             "bundle batch interrupted",
         )
         .into());
+    }
+    if writer_finished {
+        let error = output_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(error) = error
+            && error.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(
+                figlens::FigError::new(figlens::ErrorKind::OutputWrite, error.to_string()).into(),
+            );
+        }
     }
     Ok(())
 }
@@ -1310,9 +1334,11 @@ impl BatchProgress {
         }
     }
 
-    /// Queues one progress line; a full queue stops waiting when cancellation arrives.
+    /// Queues one progress line. A full queue waits while the writer drains; after cancellation
+    /// it waits only the cancellation grace, then drops the line instead of delaying exit.
     fn send(&self, line: String, stop: &std::sync::atomic::AtomicBool) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cancel_deadline = None;
         loop {
             if state.finished {
                 return;
@@ -1322,12 +1348,23 @@ impl BatchProgress {
                 self.changed.notify_all();
                 return;
             }
+            let now = std::time::Instant::now();
             if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                return;
+                let deadline = *cancel_deadline.get_or_insert(now + PROGRESS_CANCEL_GRACE);
+                if now >= deadline {
+                    return;
+                }
+            } else {
+                cancel_deadline = None;
             }
+            let wait = cancel_deadline
+                .map(|deadline: std::time::Instant| {
+                    deadline.saturating_duration_since(now).min(PROGRESS_POLL)
+                })
+                .unwrap_or(PROGRESS_POLL);
             state = self
                 .changed
-                .wait_timeout(state, PROGRESS_POLL)
+                .wait_timeout(state, wait)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
@@ -1758,11 +1795,15 @@ fn finish_jobs(
 
 /// Ctrl-C and SIGTERM while the CLI runs index jobs or writes bundles cancel them: index jobs
 /// kill their worker, wait for it and record `cancelled`, while bundles poll between bounded
-/// steps, drop their own `.part` and keep existing outputs.
+/// steps, drop their own `.part` and keep existing outputs. Only bundle runs preserve inherited
+/// ignored signals and force exit on a repeated SIGINT; after cleanup a bundle restores default
+/// actions and re-raises the caught signal so shell loops and blocked stdout end with it.
 mod signals {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
     pub static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+    static CAUGHT_SIGNAL: AtomicI32 = AtomicI32::new(0);
+    static BUNDLE: AtomicBool = AtomicBool::new(false);
 
     #[cfg(unix)]
     unsafe extern "C" {
@@ -1779,22 +1820,7 @@ mod signals {
     static WAKE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
     #[cfg(unix)]
-    extern "C" fn interrupted(signum: i32) {
-        // Only the first signal writes, so repeats never fill the socket. A repeated SIGTERM is
-        // swallowed, not fatal: a wrapper forwards the host's group SIGTERM, which must not cut
-        // the release short. A repeated SIGINT restores the default action and re-raises, so a
-        // second Ctrl-C ends a process blocked in a stdout write.
-        if INTERRUPTED.swap(true, Ordering::SeqCst) {
-            if signum == 2 {
-                // SAFETY: signal(2) and raise(2) are async-signal-safe. With SIG_DFL restored,
-                // the raised SIGINT terminates the process even while a syscall is blocked.
-                unsafe {
-                    signal(2, 0);
-                    raise(2);
-                }
-            }
-            return;
-        }
+    unsafe fn wake_waiter() {
         let fd = WAKE.load(Ordering::SeqCst);
         if fd >= 0 {
             // SAFETY: write(2) is async-signal-safe; nonblocking, so a full buffer drops the byte
@@ -1806,6 +1832,38 @@ mod signals {
                 *errno() = saved;
             }
         }
+    }
+
+    /// Non-bundle CLI behavior: the first signal cancels; repeats are swallowed, preserving
+    /// existing MCP, watch and index-job cleanup.
+    #[cfg(unix)]
+    extern "C" fn interrupted(_: i32) {
+        if INTERRUPTED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // SAFETY: the handler only swaps an atomic, reads errno and writes one byte, all
+        // async-signal-safe.
+        unsafe { wake_waiter() };
+    }
+
+    /// Bundle behavior: record the caught signal for re-raising after cleanup; a repeated SIGINT
+    /// restores the default action and re-raises, so a second Ctrl-C forces the exit.
+    #[cfg(unix)]
+    extern "C" fn bundle_interrupted(signum: i32) {
+        if INTERRUPTED.swap(true, Ordering::SeqCst) {
+            if signum == 2 {
+                // SAFETY: signal(2) and raise(2) are async-signal-safe. With SIG_DFL restored,
+                // the raised SIGINT terminates the process even while a syscall is blocked.
+                unsafe {
+                    signal(2, 0);
+                    raise(2);
+                }
+            }
+            return;
+        }
+        CAUGHT_SIGNAL.store(signum, Ordering::SeqCst);
+        // SAFETY: see `interrupted`.
+        unsafe { wake_waiter() };
     }
 
     /// Wakes once `catch`'s handler runs, and for nothing else.
@@ -1849,17 +1907,71 @@ mod signals {
         }
     }
 
+    /// Non-bundle CLI signal handler: overrides inherited `SIG_IGN` as main does, so a background
+    /// `watch run` or host-forwarded SIGINT still stops the command.
     #[cfg(unix)]
     pub fn catch() {
         let handler = interrupted as extern "C" fn(i32) as usize;
-        // SAFETY: signal returns the previous disposition (SIG_IGN is 1). A job whose parent
+        // SAFETY: the handler only swaps an atomic and writes one byte, both async-signal-safe.
+        unsafe {
+            signal(2, handler);
+            signal(15, handler);
+        }
+    }
+
+    /// Bundle signal handler: preserves inherited `SIG_IGN` for SIGINT/SIGTERM and arranges for
+    /// cleanup before the caught signal is re-raised.
+    #[cfg(unix)]
+    pub fn catch_bundle() {
+        let handler = bundle_interrupted as extern "C" fn(i32) as usize;
+        // SAFETY: signal returns the previous disposition (SIG_IGN is 1). A bundle whose parent
         // ignored SIGINT or SIGTERM (`trap '' INT` in a shell) keeps ignoring it; other
-        // dispositions get the handler.
+        // dispositions get the bundle handler.
         unsafe {
             for signum in [2, 15] {
                 if signal(signum, handler) == 1 {
                     signal(signum, 1);
                 }
+            }
+        }
+        BUNDLE.store(true, Ordering::SeqCst);
+    }
+
+    /// Restores default signal actions after a bundle command and re-raises a caught signal
+    /// before stdout/stderr is touched again, so an interrupted run exits by signal.
+    pub fn finish_bundle() {
+        if !BUNDLE.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            let caught = CAUGHT_SIGNAL.swap(0, Ordering::SeqCst);
+            // SAFETY: restore SIG_DFL for the signals catch_bundle changed, then raise the caught
+            // signal outside its handler; both calls are async-signal-safe.
+            unsafe {
+                signal(2, 0);
+                signal(15, 0);
+                if caught != 0 {
+                    raise(caught);
+                }
+            }
+            if caught != 0 {
+                // The default action ends the process; keep a failure status if raise returns.
+                std::process::exit(128 + caught);
+            }
+        }
+        #[cfg(windows)]
+        {
+            // SAFETY: remove the bundle handler installed by catch_bundle.
+            unsafe {
+                windows_sys::Win32::System::Console::SetConsoleCtrlHandler(
+                    Some(bundle_interrupted),
+                    0,
+                );
+            }
+            if INTERRUPTED.load(Ordering::SeqCst) {
+                // Windows has no signal to raise; fail before touching stdout or stderr again.
+                std::process::exit(1);
             }
         }
     }
@@ -1881,6 +1993,19 @@ mod signals {
     unsafe extern "system" fn interrupted(_: u32) -> i32 {
         let _held = WAKE.0.lock();
         INTERRUPTED.store(true, Ordering::SeqCst);
+        WAKE.1.notify_all();
+        1
+    }
+
+    /// Bundle console handler: a first Ctrl-C runs cooperative cleanup; a repeated Ctrl-C
+    /// returns false so the default handler terminates the process.
+    #[cfg(windows)]
+    unsafe extern "system" fn bundle_interrupted(_: u32) -> i32 {
+        if INTERRUPTED.swap(true, Ordering::SeqCst) {
+            return 0;
+        }
+        CAUGHT_SIGNAL.store(2, Ordering::SeqCst);
+        let _held = WAKE.0.lock();
         WAKE.1.notify_all();
         1
     }
@@ -1918,6 +2043,15 @@ mod signals {
         unsafe {
             windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(interrupted), 1);
         }
+    }
+
+    #[cfg(windows)]
+    pub fn catch_bundle() {
+        // SAFETY: the handler runs on its own thread, so it may lock and notify.
+        unsafe {
+            windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(bundle_interrupted), 1);
+        }
+        BUNDLE.store(true, Ordering::SeqCst);
     }
 
     #[cfg(windows)]
@@ -2504,5 +2638,41 @@ mod tests {
         assert!(progress.send_final("two".to_owned(), deadline));
         assert_eq!(drainer.join().unwrap().as_deref(), Some("one"));
         assert_eq!(progress.next().as_deref(), Some("two"));
+    }
+
+    #[test]
+    fn written_frame_lines_wait_for_room_after_cancellation() {
+        let progress = std::sync::Arc::new(BatchProgress::new(1));
+        let stop = std::sync::atomic::AtomicBool::new(true);
+        progress.send("first".to_owned(), &stop);
+        let drainer = {
+            let progress = std::sync::Arc::clone(&progress);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                progress.next()
+            })
+        };
+        let started = Instant::now();
+        progress.send("second".to_owned(), &stop);
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(30), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+        assert_eq!(drainer.join().unwrap().as_deref(), Some("first"));
+        assert_eq!(progress.next().as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn written_frame_lines_drop_after_the_cancellation_grace() {
+        let progress = BatchProgress::new(1);
+        let stop = std::sync::atomic::AtomicBool::new(true);
+        progress.send("first".to_owned(), &stop);
+        let started = Instant::now();
+        progress.send("second".to_owned(), &stop);
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(150), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        assert_eq!(progress.next().as_deref(), Some("first"));
+        let state = progress.state.lock().unwrap();
+        assert!(state.lines.is_empty());
     }
 }

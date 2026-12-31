@@ -3,6 +3,7 @@
 
 use std::fs::File;
 use std::io::{Read, Write};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -46,7 +47,46 @@ fn write_slow_fixture(path: &Path) {
     use kiwi_schema::{Fields, Value};
 
     let doc = Document::from_bytes(FIXTURE, "first-success").expect("public fixture");
-    let schema = &doc.schema;
+    let schema = {
+        use kiwi_schema::{Def, DefKind, Field, Schema};
+        let mut defs = Schema::decode(&doc.schema.encode())
+            .expect("fixture schema")
+            .defs;
+        let blend = defs.len() as i32;
+        let pos = defs
+            .iter()
+            .position(|def| def.name == "NodeChange")
+            .unwrap();
+        let Def {
+            name,
+            kind,
+            mut fields,
+            ..
+        } = defs.remove(pos);
+        let value = fields.iter().map(|field| field.value).max().unwrap_or(0) + 1;
+        fields.push(Field {
+            name: "blendMode".into(),
+            type_id: blend,
+            is_array: false,
+            value,
+        });
+        defs.insert(pos, Def::new(name, kind, fields));
+        defs.push(Def::new(
+            "BlendMode".into(),
+            DefKind::Enum,
+            ["PASS_THROUGH", "NORMAL", "MULTIPLY"]
+                .into_iter()
+                .enumerate()
+                .map(|(value, name)| Field {
+                    name: name.into(),
+                    type_id: 0,
+                    is_array: false,
+                    value: value as u32,
+                })
+                .collect(),
+        ));
+        Schema::new(defs)
+    };
     let message = doc.message().expect("public fixture message");
     let mut nodes = match message.get("nodeChanges").expect("nodeChanges").clone() {
         Value::Array(nodes) => nodes,
@@ -98,6 +138,7 @@ fn write_slow_fixture(path: &Path) {
             ("parentIndex", parent(1, "a")),
             ("size", size(16.0)),
             ("fillPaints", image_paint()),
+            ("blendMode", Value::Enum("BlendMode", "MULTIPLY")),
         ]),
     ));
     nodes.push(Value::Object(
@@ -128,7 +169,7 @@ fn write_slow_fixture(path: &Path) {
 
     let mut canvas = b"fig-kiwi".to_vec();
     canvas.extend(doc.version.to_le_bytes());
-    for bytes in [schema.encode(), message.encode(schema)] {
+    for bytes in [schema.encode(), message.encode(&schema)] {
         let mut encoder =
             flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
         encoder.write_all(&bytes).unwrap();
@@ -209,6 +250,79 @@ fn progress_lines(raw: &[u8]) -> Vec<serde_json::Value> {
         .collect()
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn a_real_sigint_during_asset_rendering_preserves_old_output() {
+    let dir = TempDir::new("bundle-signal-assets");
+    let fig = dir.0.join("slow.fig");
+    let out_dir = dir.0.join("out");
+    let tmp_dir = dir.0.join("tmp");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    write_slow_fixture(&fig);
+    let out = out_dir.join("bundle.zip");
+    std::fs::write(&out, b"old bundle").unwrap();
+    let hold = dir.0.join("hold");
+    std::fs::write(&hold, b"").unwrap();
+    let reached = dir.0.join("hold.reached");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_figlens"))
+        .arg("bundle")
+        .arg(&fig)
+        .arg("0:1")
+        .arg(&out)
+        .env("TMPDIR", &tmp_dir)
+        .env(
+            "FIGLENS_TEST_HOLD",
+            format!("bundle-composite:{}", hold.display()),
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        if reached.exists() {
+            break;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            let mut stderr = String::new();
+            if let Some(mut pipe) = child.stderr.take() {
+                let _ = pipe.read_to_string(&mut stderr);
+            }
+            panic!("figlens exited ({status}) before rendering assets; stderr: {stderr}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for asset rendering to start"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let sent = unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    assert_eq!(sent, 0, "kill(SIGINT) failed");
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the first SIGINT must be caught while assets render"
+    );
+    std::fs::remove_file(&hold).unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.signal(),
+        Some(libc::SIGINT),
+        "status {:?}, stderr: {stderr}",
+        output.status
+    );
+    assert!(stderr.is_empty(), "{stderr}");
+    assert_eq!(std::fs::read(&out).unwrap(), b"old bundle");
+    assert!(
+        part_names(&out_dir).is_empty(),
+        "{:?}",
+        part_names(&out_dir)
+    );
+}
+
 #[test]
 fn a_real_sigint_during_zip_writing_removes_only_the_own_part() {
     let dir = TempDir::new("bundle-signal");
@@ -246,11 +360,12 @@ fn a_real_sigint_during_zip_writing_removes_only_the_own_part() {
     let output = child.wait_with_output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
-        output.status.code(),
-        Some(1),
-        "expected a caught interruption, not death by signal; stderr: {stderr}"
+        output.status.signal(),
+        Some(libc::SIGINT),
+        "expected the caught signal to be re-raised; status {:?}, stderr: {stderr}",
+        output.status
     );
-    assert!(stderr.contains("bundle interrupted"), "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
     assert_eq!(std::fs::read(&out).unwrap(), b"old bundle");
     assert_eq!(std::fs::read(&bystander).unwrap(), b"keep");
     assert_eq!(std::fs::read(&unrelated).unwrap(), b"another writer");
@@ -348,8 +463,13 @@ fn cancelled_batch_reports_unstarted_frames_without_starting_them() {
     assert_eq!(sent, 0, "kill(SIGINT) failed");
     let output = child.wait_with_output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
-    assert!(stderr.contains("bundle batch interrupted"), "{stderr}");
+    assert_eq!(
+        output.status.signal(),
+        Some(libc::SIGINT),
+        "status {:?}, stderr: {stderr}",
+        output.status
+    );
+    assert!(stderr.is_empty(), "{stderr}");
     let lines = progress_lines(&output.stdout);
     assert_eq!(
         lines.len(),
@@ -553,11 +673,11 @@ fn interrupted_batch_with_stalled_stdout_exits_bounded_and_cleans_up() {
         .read_to_string(&mut stderr)
         .unwrap();
     assert_eq!(
-        status.code(),
-        Some(1),
+        status.signal(),
+        Some(libc::SIGINT),
         "status {status:?}, stderr: {stderr}"
     );
-    assert!(stderr.contains("bundle batch interrupted"), "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
     assert_eq!(std::fs::read(out_dir.join("0-1.zip")).unwrap(), old);
     assert_eq!(std::fs::read(&bystander).unwrap(), b"keep");
     assert_eq!(std::fs::read(&unrelated).unwrap(), b"another writer");
@@ -571,16 +691,8 @@ fn interrupted_batch_with_stalled_stdout_exits_bounded_and_cleans_up() {
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn a_second_sigint_ends_a_single_bundle_blocked_on_stdout() {
+fn full_pipe() -> (File, File) {
     use std::os::fd::FromRawFd;
-    use std::os::unix::process::ExitStatusExt;
-
-    let dir = TempDir::new("bundle-signal-stall-single");
-    let out_dir = dir.0.join("out");
-    std::fs::create_dir_all(&out_dir).unwrap();
-    let out = out_dir.join("bundle.zip");
-    std::fs::write(&out, b"old").unwrap();
 
     let mut fds = [0 as libc::c_int; 2];
     assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
@@ -605,50 +717,178 @@ fn a_second_sigint_ends_a_single_bundle_blocked_on_stdout() {
         }
         written += n as usize;
     }
-    let read = unsafe { File::from_raw_fd(fds[0]) };
-    let write = unsafe { File::from_raw_fd(fds[1]) };
+    unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_single_signal_ends_a_single_bundle_blocked_on_stdout() {
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let dir = TempDir::new(&format!("bundle-signal-stall-single-{signal}"));
+        let out_dir = dir.0.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let out = out_dir.join("bundle.zip");
+        std::fs::write(&out, b"old").unwrap();
+        let (read, write) = full_pipe();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_figlens"))
+            .args(["bundle", FIG, "0:1", out.to_str().unwrap()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(write))
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if std::fs::metadata(&out).is_ok_and(|metadata| metadata.len() > 3) {
+                break;
+            }
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("bundle exited before blocking on stdout: {status:?}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for publication"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+        let status = wait_bounded(&mut child, Duration::from_secs(5)).unwrap_or_else(|| {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("blocked bundle stayed alive after signal {signal}")
+        });
+        assert_eq!(status.signal(), Some(signal), "status {status:?}");
+        assert!(own_parts(&out_dir).is_empty());
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert!(stderr.is_empty(), "{stderr}");
+        drop(read);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn interrupted_batch_with_full_stdout_and_stderr_exits_bounded() {
+    let dir = TempDir::new("bundle-signal-stall-full");
+    let out_dir = dir.0.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let list = dir.0.join("frames.txt");
+    std::fs::write(&list, "0:999\n").unwrap();
+    let (read, write) = full_pipe();
+    let stderr_write = write.try_clone().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_figlens"))
-        .args(["bundle", FIG, "0:1", out.to_str().unwrap()])
+        .args([
+            "bundle",
+            FIG,
+            "--frames",
+            list.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--jobs",
+            "1",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::from(write))
-        .stderr(Stdio::piped())
+        .stderr(Stdio::from(stderr_write))
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if std::fs::metadata(&out).is_ok_and(|metadata| metadata.len() > 3) {
-            break;
-        }
+    while !pipe_writer_wchan(child.id()) {
         if let Some(status) = child.try_wait().unwrap() {
-            panic!("bundle exited before blocking on stdout: {status:?}");
+            panic!("figlens exited before filling the shared pipe: {status:?}");
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for publication"
+            "timed out waiting for batch output to block on the shared pipe"
         );
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(10));
     }
-    std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
-    std::thread::sleep(Duration::from_millis(50));
-    assert!(
-        child.try_wait().unwrap().is_none(),
-        "the first SIGINT must be caught, leaving the process blocked on stdout"
-    );
     assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
     let status = wait_bounded(&mut child, Duration::from_secs(5)).unwrap_or_else(|| {
         let _ = child.kill();
         let _ = child.wait();
-        panic!("a second SIGINT did not end the process blocked on stdout")
+        panic!("batch stayed alive after SIGINT with full stdout and stderr")
     });
     assert_eq!(status.signal(), Some(libc::SIGINT), "status {status:?}");
-    assert!(own_parts(&out_dir).is_empty());
-    let mut stderr = String::new();
-    child
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut stderr)
-        .unwrap();
     drop(read);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn bundle_batch_stdout_error_is_not_swallowed() {
+    let dir = TempDir::new("bundle-signal-dev-full");
+    let out_dir = dir.0.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let list = dir.0.join("frames.txt");
+    std::fs::write(&list, "0:1\n").unwrap();
+    let full = File::create("/dev/full").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_figlens"))
+        .args([
+            "bundle",
+            FIG,
+            "--frames",
+            list.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--jobs",
+            "1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(full))
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "status {:?}, stderr: {stderr}",
+        output.status
+    );
+    assert!(stderr.contains("No space left on device"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupted_bundle_stops_a_shell_loop() {
+    let dir = TempDir::new("bundle-signal-loop");
+    let fig = dir.0.join("slow.fig");
+    write_slow_fixture(&fig);
+    let out_dir = dir.0.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let marker = dir.0.join("marker.txt");
+    let script = r#"for i in 1 2; do "$1" bundle "$2" 0:1 "$3/$i.zip" >/dev/null 2>/dev/null; echo "done-$i" >> "$4"; done; echo finished >> "$4""#;
+    let mut child = Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .arg("bash")
+        .arg(env!("CARGO_BIN_EXE_figlens"))
+        .arg(&fig)
+        .arg(&out_dir)
+        .arg(&marker)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    wait_for_part(&mut child, &out_dir, Duration::from_secs(120));
+    // A terminal's Ctrl-C reaches the foreground process group (bash and its current bundle).
+    // SAFETY: the negative pid targets only the child group created by process_group(0).
+    assert_eq!(unsafe { libc::kill(-(child.id() as i32), libc::SIGINT) }, 0);
+    let status = wait_bounded(&mut child, Duration::from_secs(10)).unwrap_or_else(|| {
+        let _ = unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+        let _ = child.wait();
+        panic!("shell loop did not stop after the interrupted bundle")
+    });
+    assert!(!status.success(), "{status:?}");
+    let contents = std::fs::read_to_string(&marker).unwrap_or_default();
+    assert!(!contents.contains("finished"), "{contents}");
+    assert!(!out_dir.join("2.zip").exists());
 }
