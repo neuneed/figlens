@@ -368,6 +368,7 @@ pub fn write_with_states_until(
                 .collect::<Result<Vec<_>, _>>()
         },
         || {
+            check_cancel(cancel).map_err(|error| error.to_string())?;
             let (svg, left_out) = prepared.export_svg_reporting(tree, area, 1.0, false);
             render::encode_png(&prepared.pixmap(&svg)?).map(|png| (png, left_out))
         },

@@ -183,6 +183,8 @@ usage:
                                              (- reads stdin);
                                              writes <dir>/<nodeId>.zip (`:` as `-`), prints one JSON line
                                              per frame ({nodeId,path,warnings} or {nodeId,error});
+                                             Ctrl-C keeps finished zips and removes unfinished ones; a
+                                             second Ctrl-C exits at once and may leave a .part file;
                                              --jobs limits concurrent frames (0/default: all cores), not rendering
   figlens export <file.fig> <node> <out> [--bounds layout|render] [--scale N] [--quality 1-100]
           [--max-kb N] [--max-size N] [--match-dir DIR] [--hide ID[,ID...]]
@@ -1951,21 +1953,20 @@ mod signals {
         }
         #[cfg(unix)]
         {
-            let caught = CAUGHT_SIGNAL.swap(0, Ordering::SeqCst);
             // SAFETY: restore SIG_DFL for the signals catch_bundle handles, not for one it left
-            // ignored, then raise the caught signal outside its handler; both calls are
-            // async-signal-safe.
+            // ignored; signal is async-signal-safe.
             unsafe {
                 for (signum, handled) in [2, 15].into_iter().zip(&HANDLED) {
                     if handled.load(Ordering::SeqCst) {
                         signal(signum, 0);
                     }
                 }
-                if caught != 0 {
-                    raise(caught);
-                }
             }
+            // Read once no handler can run any more, so a signal just before is not lost.
+            let caught = CAUGHT_SIGNAL.swap(0, Ordering::SeqCst);
             if caught != 0 {
+                // SAFETY: raise the caught signal outside its handler, with its default action.
+                unsafe { raise(caught) };
                 // The default action ends the process; keep a failure status if raise returns.
                 std::process::exit(128 + caught);
             }
